@@ -82,7 +82,6 @@ local World = module(shared, "WorldConfig")
 local Combat = module(shared, "CombatConfig")
 local Species = module(shared, "CreatureDefinitions")
 local Abilities = module(shared, "AbilityDefinitions")
-local AbilityUpgrades = module(shared, "AbilityUpgradeConfig")
 local Rewards = module(shared, "RewardsConfig")
 local FoodMagnet = module(shared, "FoodMagnet")
 local Boss = module(shared, "BossConfig")
@@ -108,21 +107,21 @@ end)
 assert(loaded and type(WindUI) == "table", "Could not load WindUI: " .. tostring(WindUI))
 
 local cfg = {
-    farm = false, hunt = false, bite = false, ability = false, dismissOffers = true,
+    farm = false, hunt = false, bite = false, dismissOffers = true,
     speed = false, noclip = false, esp = false, rewards = false,
     flee = false, sweep = false, evolve = false, boss = false, waves = false,
     weakerOnly = true, speedMultiplier = 2.5, radius = 1200,
     healthFloor = 25, threatRange = 100,
     sweepRadius = 90,
 }
-local activeFlags = {"dismissOffers", "farm", "hunt", "bite", "ability", "speed", "noclip", "esp", "rewards", "flee", "sweep", "evolve", "boss", "waves"}
+local activeFlags = {"dismissOffers", "farm", "hunt", "bite", "speed", "noclip", "esp", "rewards", "flee", "sweep", "evolve", "boss", "waves"}
 local s = {
     alive = true, dead = false, visible = true, status = "Ready. Choose a feature.",
     connections = {}, jobs = {}, buttons = {}, food = {}, foodConnections = {},
     ignored = setmetatable({}, {__mode = "k"}),
     collision = setmetatable({}, {__mode = "k"}), highlights = {},
     started = os.clock(), foodCount = 0, confirmations = 0,
-    lastFood = -math.huge, lastBite = 0, lastAbility = 0,
+    lastFood = -math.huge, lastBite = 0,
     lastError = "", errorAt = -math.huge, lastThreatScan = -math.huge,
 }
 local Window, speedControl
@@ -238,6 +237,7 @@ end
 local function clearTarget()
     s.target, s.kind, s.contactAt, s.lastDistance, s.progressAt = nil, nil, nil, nil, nil
     s.foodSelectedAt, s.foodDistance = nil, nil
+    s.detourDirection, s.detourUntil = nil, nil
     s.facing, s.targetHP, s.damageAt, s.repositionUntil, s.repositionAt = nil, nil, nil, nil, nil
 end
 local function restoreCollision()
@@ -363,12 +363,18 @@ local function syncFoodFolder()
     if folder == s.foodFolder then return end
     for _, c in ipairs(s.foodConnections) do c:Disconnect() end
     s.foodConnections, s.food, s.foodCount, s.foodFolder = {}, {}, 0, folder
+    s.foodHomes, s.nextFoodScan = {}, nil
+    if s.kind == "food" then clearTarget() end
     if not folder then return end
     local function add(part)
-        if part:IsA("BasePart") and not s.food[part] then s.food[part] = true; s.foodCount = s.foodCount + 1 end
+        if part:IsA("BasePart") and not s.food[part] then
+            s.food[part] = true; s.foodCount = s.foodCount + 1
+            s.foodHomes[part] = part.Position
+            s.nextFoodScan = nil
+        end
     end
     local function remove(part)
-        if s.food[part] then s.food[part] = nil; s.foodCount = s.foodCount - 1 end
+        if s.food[part] then s.food[part] = nil; s.foodHomes[part] = nil; s.foodCount = s.foodCount - 1 end
         if s.kind == "food" and s.target == part then
             s.nextFoodScan = nil
             s.command, s.recoverUntil, s.motionAt = nil, nil, nil
@@ -387,7 +393,7 @@ local function chooseFood(root, radius)
     s.nextFoodScan = now + 0.15
     for part in pairs(s.food) do
         if part.Parent == s.foodFolder and (s.ignored[part] or 0) <= now then
-            local offset = part.Position - root.Position
+            local offset = (s.foodHomes[part] or part.Position) - root.Position
             local d = offset.Magnitude
             if d <= radius then
                 local turn = d > 0.01 and 1 - root.CFrame.LookVector:Dot(offset.Unit) or 0
@@ -507,18 +513,7 @@ local function attack(c, root, enemy)
         s.lastBite = now + math.max(0.2, cooldown)
         fire("Bite", direction, enemy)
     end
-    if cfg.ability and now >= s.lastAbility then
-        local ability = Abilities and Abilities.For and Abilities.For(c, def)
-        if not ability or ability.kind == "dash" or ability.kind == "burrow" then return end
-        local metres = Abilities.Metres and Abilities.Metres(c, ability) or 1
-        local mult = AbilityUpgrades and AbilityUpgrades.Multiplier(player, "Reach") or 1
-        if offset.Magnitude > reach + (ability.range or 0) * metres * mult then return end
-        if (tonumber(c:GetAttribute("JamUntil")) or 0) > Workspace:GetServerTimeNow() then return end
-        local cooldownMult = AbilityUpgrades and AbilityUpgrades.Multiplier(player, "Cooldown") or 1
-        s.lastAbility = now + math.max(1, (ability.cooldown or 10) / math.max(0.01, cooldownMult))
-        local aim = offset
-        fire("UseAbility", aim.Magnitude > 0.001 and aim.Unit or direction, enemy)
-    end
+
 end
 local function brain()
     local c, root = character()
@@ -538,7 +533,7 @@ local function brain()
         elseif cfg.hunt or cfg.boss or cfg.waves then s.target, s.kind = chooseEnemy(c, root, cfg.radius), "npc" end
     end
     s.status = s.target and ("Target: " .. s.target.Name) or "Ready / no eligible nearby target."
-    if cfg.hunt or cfg.bite or cfg.ability or cfg.boss or cfg.waves then
+    if cfg.hunt or cfg.bite or cfg.boss or cfg.waves then
         if cfg.hunt or cfg.boss or cfg.waves then
             attack(c, root, s.kind == "npc" and s.target or nil)
         elseif not (cfg.farm or cfg.sweep) then
@@ -566,27 +561,44 @@ local function motors(root, velocity, facing)
 end
 local function avoidObstacles(c, root, desired)
     if cfg.noclip or desired.Magnitude < 0.01 then return desired end
-    local radius = math.clamp(root.Size.X * 0.35, 0.5, 12)
-    local distance = math.max(6, desired.Magnitude * 0.15 + radius)
-    local hit = Workspace:Spherecast(root.Position, radius, desired.Unit * distance, rayParams(c, s.target))
-    if not hit then return desired end
-    local direction = desired.Unit
-    local slide = direction - hit.Normal * direction:Dot(hit.Normal)
-    if slide.Magnitude > 0.15 then
-        local result = slide.Unit * math.min(desired.Magnitude, 70)
-        if not Workspace:Spherecast(root.Position, radius, result.Unit * 8, rayParams(c, s.target)) then return result end
+    local now = os.clock()
+    local radius = math.clamp(root.Size.X * 0.5, 0.5, 24)
+    local params = rayParams(c, s.target)
+    local function clear(direction, distance)
+        if World and direction.Y > 0 and root.Position.Y + direction.Y * distance >= World.SeaLevel - radius then return false end
+        return not Workspace:Spherecast(root.Position, radius, direction * distance, params)
     end
-    -- Choose a clear side route instead of pushing into the same wall indefinitely.
-    for _, side in ipairs({Vector3.yAxis, Vector3.new(0, -1, 0), Vector3.xAxis, Vector3.new(0, 0, 1)}) do
-        if not Workspace:Spherecast(root.Position, radius, side * 15, rayParams(c, s.target)) then
-            return side * math.min(desired.Magnitude, 45)
+    -- Keep following a clear detour rather than turning back into the rock each frame.
+    if s.detourDirection and now < (s.detourUntil or 0) then
+        if clear(s.detourDirection, 18) then
+            s.facing = s.detourDirection
+            return s.detourDirection * math.min(desired.Magnitude, 30)
+        end
+        s.detourDirection, s.detourUntil = nil, nil
+    end
+    local direction = desired.Unit
+    local distance = math.max(12, desired.Magnitude * 0.3 + radius)
+    local hit = Workspace:Spherecast(root.Position, radius, direction * distance, params)
+    if not hit then return desired end
+    local slide = direction - hit.Normal * direction:Dot(hit.Normal)
+    local sides = {}
+    if slide.Magnitude > 0.15 then table.insert(sides, slide.Unit) end
+    local right = Vector3.new(-direction.Z, 0, direction.X)
+    if right.Magnitude < 0.1 then right = Vector3.xAxis else right = right.Unit end
+    table.insert(sides, right); table.insert(sides, right * -1)
+    table.insert(sides, Vector3.yAxis); table.insert(sides, Vector3.yAxis * -1)
+    for _, side in ipairs(sides) do
+        if clear(side, 36) then
+            s.detourDirection, s.detourUntil = side, now + 0.8
+            s.facing = side
+            return side * math.min(desired.Magnitude, 30)
         end
     end
     return Vector3.zero
 end
 local function navigate(c, root, part, dt)
     local origin = s.kind == "food" and FoodMagnet and FoodMagnet.Head(c, root, root.Size.X / 2) or root.Position
-    local goal = part.Position
+    local goal = s.kind == "food" and s.foodHomes and s.foodHomes[part] or part.Position
     local delta = goal - origin
     local distance = delta.Magnitude
     local direction = distance > 0.001 and delta.Unit or root.CFrame.LookVector
@@ -612,17 +624,18 @@ local function navigate(c, root, part, dt)
     if s.kind == "food" then
         local eat = FoodMagnet and FoodMagnet.Reach and FoodMagnet.Reach(c, root.Size.X / 2, part.Size.X) or root.Size.X / 2 + 3
         if distance <= math.max(1, eat * 0.55) then
-            -- Wait for the selected orb to disappear; recovery retries this same orb.
+            -- Preserve feeding direction while waiting for removal.
+            s.facing = root.CFrame.LookVector
             return Vector3.zero
         end
         s.contactAt = nil
         -- Long creatures can have their feeding point far ahead of the root.
         -- Aim at the food while steering the root into place, including reversing
         -- when the food is already between the root and the head.
-        local fromRoot = part.Position - root.Position
+        local fromRoot = goal - root.Position
         local aim = fromRoot.Magnitude > 0.001 and fromRoot.Unit or root.CFrame.LookVector
         local headOffset = (origin - root.Position).Magnitude
-        local rootGoal = part.Position - aim * headOffset
+        local rootGoal = goal - aim * headOffset
         local move = rootGoal - root.Position
         s.facing = aim
         return move.Magnitude > 0.001 and move.Unit * math.min(speedFor(c, true), move.Magnitude * math.min(10, 0.8 / math.max(dt or 0.016, 0.016))) or Vector3.zero
@@ -887,7 +900,7 @@ toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you 
 button(tabs.farm, "Stop Farming", function() for _, key in ipairs({"farm", "sweep", "hunt", "boss", "waves"}) do setFlag(key, false) end end)
 toggle(tabs.combat, "weakerOnly", "Weaker NPCs Only", "Default ON: no higher tier, no larger body and at least 15% less maximum HP. Unknown stats are skipped.")
 toggle(tabs.combat, "bite", "Auto Attack", "Automatically bites nearby eligible NPCs. NPC farming attacks its selected target.")
-toggle(tabs.combat, "ability", "Auto Combat Ability", "Uses your equipped combat ability on the active NPC target. Normal cooldowns apply.")
+toggle(tabs.combat, "Auto Combat Ability", "Uses your equipped combat ability on the active NPC target. Normal cooldowns apply.")
 toggle(tabs.movement, "speed", "Fast Swim", "Direct movement override for WASD / Space / E / Q. Left Shift uses burst speed.")
 speedControl = slider(tabs.movement, "speedMultiplier", "Swim Speed Multiplier", 1, 3, 0.5, "You get set back by the anti-cheat if you make it too fast. Controls both manual swimming and farming.")
 toggle(tabs.movement, "noclip", "Noclip", "Detected")
@@ -931,7 +944,7 @@ Window:OnDestroy(function() if s.alive then disposeToolkit(true) end end)
 connect(shutdown.Event, disposeToolkit)
 connect(player.CharacterAdded, function()
     s.dead = false; clearTarget(); restoreCollision()
-    s.lastBite, s.lastAbility, s.lastThreatScan = 0, 0, -math.huge
+    s.lastBite, s.lastThreatScan = 0, -math.huge
     s.threat, s.escape, s.command = nil, nil, nil
     s.escapeUntil, s.recoverUntil, s.motionAt, s.dangerCache = nil, nil, nil, nil
 end)
