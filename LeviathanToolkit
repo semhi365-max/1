@@ -33,7 +33,7 @@ local function startToolkit()
         end
     end) end
 -- Leviathan Toolkit / WindUI
--- One target at a time; confirmed removal/death advances, sustained stalls trigger recovery.
+-- One food at a time: removal or a 500 ms selection deadline advances to the next.
 -- Right Shift: show/hide. Use individual toggles to stop features.
 -- Minimal English menu; no biome options or System/Status panels.
 -- All farming uses continuous swimming. No target teleports; clear water and auto-respawn removed.
@@ -393,6 +393,7 @@ local function syncFoodFolder()
         if s.food[part] then s.food[part] = nil; s.foodCount = s.foodCount - 1 end
         if s.kind == "food" and s.target == part then
             s.nextFoodScan = nil
+            s.command, s.recoverUntil, s.motionAt = nil, nil, nil
             clearTarget()
             if refreshFoodTarget then refreshFoodTarget() end
         end
@@ -427,9 +428,14 @@ refreshFoodTarget = function(c, root)
         return nil
     end
     local now = os.clock()
-    if s.kind == "food" and s.target and s.target.Parent ~= s.foodFolder then
-        s.nextFoodScan = nil
-        clearTarget()
+    if s.kind == "food" and s.target then
+        local expired = s.foodSelectedAt and now - s.foodSelectedAt >= 0.5
+        if s.target.Parent ~= s.foodFolder or expired then
+            if expired then s.ignored[s.target] = now + 2 end
+            s.nextFoodScan = nil
+            s.command, s.recoverUntil, s.motionAt = nil, nil, nil
+            clearTarget()
+        end
     end
     if not s.target then
         local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or cfg.radius)
@@ -620,7 +626,7 @@ local function navigate(c, root, part, dt)
     if s.kind == "food" then
         local eat = FoodMagnet and FoodMagnet.Reach and FoodMagnet.Reach(c, root.Size.X / 2, part.Size.X) or root.Size.X / 2 + 3
         if distance <= math.max(1, eat * 0.55) then
-            -- Hold this item until removal confirms collection; tolerate delayed replication.
+            -- Hold until confirmed removal or the 500 ms selection deadline.
             return Vector3.zero
         end
         s.contactAt = nil
@@ -888,7 +894,7 @@ button(tabs.farm, "Start Fast Food Farm", function()
     setFlag("farm", true); setFlag("speed", true)
     s.status = "Fast food farm running; stronger-NPC escape enabled."
 end, "One click: fast swimming + food farming + escape. No target teleports.")
-toggle(tabs.farm, "farm", "Food Autofarm", "Locks one food until it disappears. Immediately selects the next; skips only after sustained lack of progress.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Locks one food for up to 500 ms. Selects the next immediately after removal or timeout.")
 toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Skips the current target and fully retreats when a stronger NPC approaches.")
 toggle(tabs.progression, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
 toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
@@ -920,16 +926,6 @@ button(tabs.rewards, "Use Ready Free Spin", function()
     local at = tonumber(player:GetAttribute("FreeSpinAt"))
     if at and at <= Workspace:GetServerTimeNow() then invoke("WheelSpin") else notice("Free Spin", "No free spin is ready yet.") end
 end)
--- Activated supports mouse and touch; this remains available when WindUI is hidden.
-local menuButton = Instance.new("TextButton")
-menuButton.Name, menuButton.Text = "MenuButton", "Menu"
-menuButton.Size = UDim2.fromOffset(72, 48)
-menuButton.Position = UDim2.new(1, -84, 0, 8)
-menuButton.BackgroundColor3 = Color3.fromRGB(28, 38, 65)
-menuButton.TextColor3 = Color3.fromRGB(255, 255, 255)
-menuButton.TextSize = 18
-menuButton.Parent = gui
-connect(menuButton.Activated, guard(function() Window:Toggle() end))
 local function fitWindow()
     local camera = Workspace.CurrentCamera
     if not camera or not Window.SetSize then return end
