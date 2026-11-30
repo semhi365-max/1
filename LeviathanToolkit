@@ -37,7 +37,7 @@ local function startToolkit()
 -- Right Shift: show/hide. Use individual toggles to stop features.
 -- Minimal English menu; no biome options or System/Status panels.
 -- All farming uses continuous swimming. No target teleports; clear water and auto-respawn removed.
--- Start Fast Food Farm enables farming, speed boost and stronger-NPC avoidance in one click.
+-- Start Fast Food Farm enables farming and speed boost in one click.
 -- One speed slider controls manual swimming and farm travel. Autofarm starts at 2.5x; slider maximum 3x; capped at 600 studs/s.
 -- WASD, Space/E up, Q down, Left Shift sprint. Touch input is used when available.
 -- Noclip uses small continuous position steps and reapplies its pose after CreatureSwim,
@@ -46,7 +46,7 @@ local function startToolkit()
 -- Weaker-only NPC filter requires known lower max HP, no larger body and no higher tier.
 -- This is a conservative heuristic, not a damage/survival guarantee.
 -- Nearby Food Sweep moves your creature; it DOES NOT unlock or spoof the MAGNET+ gamepass.
--- Both autofarms automatically avoid and flee stronger NPCs; this cannot be disabled while farming.
+-- Manual escape is suspended during farming; food and NPC selection do not avoid nearby threats.
 -- No lighting changes, Robux purchases, auto-rebirth, fake entitlements or remote flooding.
 -- Dependencies: pinned official WindUI commit; game modules from the supplied client dump.
 -- Syntax and behavior are tested with mocks, not the real Roblox physics engine.
@@ -343,32 +343,10 @@ local function npcOK(model, c)
         and model:GetAttribute(Waves and Waves.EnemyAttribute or "WavesEnemy") ~= false end
     return model:GetAttribute("Wild") == true and (not cfg.weakerOnly or weaker(model, c))
 end
-local function unsafePosition(position, c)
-    if not s.dangerCache or os.clock() >= (s.dangerRefresh or 0) or s.dangerCharacter ~= c then
-        s.dangerCache, s.dangerRefresh, s.dangerCharacter = {}, os.clock() + 0.3, c
-        for _, m in ipairs(creatures()) do
-            if m:IsA("Model") and m.PrimaryPart and m ~= c and m:GetAttribute("Wild") == true
-                and not Players:GetPlayerFromCharacter(m) and not m:GetAttribute("Dead") and stronger(m, c) then
-                table.insert(s.dangerCache, m)
-            end
-        end
-    end
-    for _, model in ipairs(s.dangerCache) do
-        if model:IsA("Model") and model.PrimaryPart and model ~= c
-            and model:GetAttribute("Wild") == true and not Players:GetPlayerFromCharacter(model)
-            and not model:GetAttribute("Dead") and (tonumber(model:GetAttribute("Health")) or 1) > 0
-            and stronger(model, c) then
-            local clearance = (position - model.PrimaryPart.Position).Magnitude
-                - model.PrimaryPart.Size.X / 2 - c.PrimaryPart.Size.X / 2
-            if clearance < cfg.threatRange then return true end
-        end
-    end
-    return false
-end
 local function chooseEnemy(c, root, radius)
     local best, bestScore
     for _, model in ipairs(creatures()) do
-        local eligible = npcOK(model, c) and (cfg.boss or cfg.waves or (not unsafePosition(model.PrimaryPart.Position, c)))
+        local eligible = npcOK(model, c)
         if eligible and (s.ignored[model] or 0) <= os.clock() then
             local d = (model.PrimaryPart.Position - root.Position).Magnitude
             if d <= radius then
@@ -414,7 +392,7 @@ local function chooseFood(root, radius)
             if d <= radius then
                 local turn = d > 0.01 and 1 - root.CFrame.LookVector:Dot(offset.Unit) or 0
                 local candidate = d + turn * math.min(d * 0.2, 12)
-                if candidate < score and not unsafePosition(part.Position, player.Character) then best, score = part, candidate end
+                if candidate < score then best, score = part, candidate end
             end
         end
     end
@@ -461,7 +439,10 @@ local function rayParams(c, extra)
     return p
 end
 local function scanThreats(c, root)
-    if not (cfg.flee or cfg.farm or cfg.hunt) then s.threat, s.escape = nil, nil; return end
+    if not cfg.flee or cfg.farm or cfg.hunt or cfg.sweep or cfg.boss or cfg.waves then
+        s.threat, s.escape, s.escapeUntil = nil, nil, nil
+        return
+    end
     local now = os.clock()
     if now - s.lastThreatScan < 0.1 then return end
     s.lastThreatScan = now
@@ -897,10 +878,10 @@ toggle(tabs.encounters, "boss", "Auto Boss", "Targets loaded bosses using their 
 toggle(tabs.encounters, "waves", "Waves Enemy Farm", "Targets loaded Waves enemies during a run. Join the run and choose cards in-game; this does not queue or buy anything.")
 button(tabs.farm, "Start Fast Food Farm", function()
     setFlag("farm", true); setFlag("speed", true)
-    s.status = "Fast food farm running; stronger-NPC escape enabled."
-end, "One click: fast swimming + food farming + escape. No target teleports.")
-toggle(tabs.farm, "farm", "Food Autofarm", "Keeps the same food until it disappears. Recovery retries it; stronger-NPC escape can interrupt farming.")
-toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Skips the current target and fully retreats when a stronger NPC approaches.")
+    s.status = "Fast food farm running."
+end, "One click: fast swimming and food farming. No target teleports.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Keeps the same food until it disappears. Recovery retries the same target.")
+toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Nearby stronger NPCs do not interrupt farming.")
 toggle(tabs.progression, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
 toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
 button(tabs.farm, "Stop Farming", function() for _, key in ipairs({"farm", "sweep", "hunt", "boss", "waves"}) do setFlag(key, false) end end)
@@ -910,7 +891,7 @@ toggle(tabs.combat, "ability", "Auto Combat Ability", "Uses your equipped combat
 toggle(tabs.movement, "speed", "Fast Swim", "Direct movement override for WASD / Space / E / Q. Left Shift uses burst speed.")
 speedControl = slider(tabs.movement, "speedMultiplier", "Swim Speed Multiplier", 1, 3, 0.5, "You get set back by the anti-cheat if you make it too fast. Controls both manual swimming and farming.")
 toggle(tabs.movement, "noclip", "Noclip", "Detected")
-toggle(tabs.combat, "flee", "Escape Stronger NPCs", "Manual escape mode. Both autofarms always avoid and flee stronger NPCs automatically.")
+toggle(tabs.combat, "flee", "Escape Stronger NPCs", "Manual escape only. Suspended while any farm mode is active.")
 button(tabs.movement, "Save Current Position", function()
     local _, root = character(); if root then s.mark = root.CFrame; s.status = "Position saved." end
 end)
@@ -933,9 +914,12 @@ button(tabs.rewards, "Use Ready Free Spin", function()
 end)
 local function fitWindow()
     local camera = Workspace.CurrentCamera
-    if not camera or not Window.SetSize then return end
+    if not camera or not Window.SetSize or not Window.SetUIScale then return end
     local viewport = camera.ViewportSize
-    Window:SetSize(UDim2.fromOffset(math.min(660, math.max(260, viewport.X - 24)), math.min(520, math.max(220, viewport.Y - 80))))
+    if viewport.X <= 0 or viewport.Y <= 0 then return end
+    -- Keep normal layout dimensions and scale both axes equally.
+    Window:SetSize(UDim2.fromOffset(660, 520))
+    Window:SetUIScale(math.min(1, math.max(0.1, math.min((viewport.X - 24) / 660, (viewport.Y - 80) / 520))))
 end
 fitWindow()
 if Workspace.CurrentCamera and Workspace.CurrentCamera.GetPropertyChangedSignal then
