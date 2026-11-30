@@ -33,7 +33,7 @@ local function startToolkit()
         end
     end) end
 -- Leviathan Toolkit / WindUI
--- One food at a time: removal or a 500 ms selection deadline advances to the next.
+-- Food stays locked until removed; recovery retries the same orb without a time-based skip.
 -- Right Shift: show/hide. Use individual toggles to stop features.
 -- Minimal English menu; no biome options or System/Status panels.
 -- All farming uses continuous swimming. No target teleports; clear water and auto-respawn removed.
@@ -429,9 +429,7 @@ refreshFoodTarget = function(c, root)
     end
     local now = os.clock()
     if s.kind == "food" and s.target then
-        local expired = s.foodSelectedAt and now - s.foodSelectedAt >= 0.5
-        if s.target.Parent ~= s.foodFolder or expired then
-            if expired then s.ignored[s.target] = now + 2 end
+        if s.target.Parent ~= s.foodFolder then
             s.nextFoodScan = nil
             s.command, s.recoverUntil, s.motionAt = nil, nil, nil
             clearTarget()
@@ -550,7 +548,7 @@ local function brain()
     if hpPercent(c) < cfg.healthFloor then s.status = "Low HP: farming and attacks paused."; return end
     if inputBlocked() then return end
     local part = targetPart()
-    if s.target and (not part or (part.Position - root.Position).Magnitude > cfg.radius
+    if s.target and (not part or (s.kind == "npc" and (part.Position - root.Position).Magnitude > cfg.radius)
         or (s.kind == "npc" and not npcOK(s.target, c))
         or (s.kind == "food" and s.target.Parent ~= s.foodFolder)) then clearTarget() end
     if not s.target then
@@ -620,13 +618,20 @@ local function navigate(c, root, part, dt)
     if not s.lastDistance or distance < s.lastDistance - 0.5 then
         s.lastDistance, s.progressAt = distance, now
     elseif s.progressAt and now - s.progressAt > (s.kind == "npc" and 12 or 6) then
-        s.ignored[s.target] = now + 5; clearTarget()
-        s.status = "Skipping a stalled target."; return Vector3.zero
+        if s.kind == "food" then
+            -- Retry the same orb instead of treating a delay as collection.
+            s.progressAt = now
+            s.recoverUntil = now + 0.4
+            s.recoverDirection = (direction * -1 + Vector3.yAxis * 0.4).Unit
+        else
+            s.ignored[s.target] = now + 5; clearTarget()
+            s.status = "Skipping a stalled NPC."; return Vector3.zero
+        end
     end
     if s.kind == "food" then
         local eat = FoodMagnet and FoodMagnet.Reach and FoodMagnet.Reach(c, root.Size.X / 2, part.Size.X) or root.Size.X / 2 + 3
         if distance <= math.max(1, eat * 0.55) then
-            -- Hold until confirmed removal or the 500 ms selection deadline.
+            -- Wait for the selected orb to disappear; recovery retries this same orb.
             return Vector3.zero
         end
         s.contactAt = nil
@@ -894,7 +899,7 @@ button(tabs.farm, "Start Fast Food Farm", function()
     setFlag("farm", true); setFlag("speed", true)
     s.status = "Fast food farm running; stronger-NPC escape enabled."
 end, "One click: fast swimming + food farming + escape. No target teleports.")
-toggle(tabs.farm, "farm", "Food Autofarm", "Locks one food for up to 500 ms. Selects the next immediately after removal or timeout.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Keeps the same food until it disappears. Recovery retries it; stronger-NPC escape can interrupt farming.")
 toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Skips the current target and fully retreats when a stronger NPC approaches.")
 toggle(tabs.progression, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
 toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
