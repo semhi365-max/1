@@ -1,0 +1,773 @@
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local Run = game:GetService("RunService")
+local Input = game:GetService("UserInputService")
+local Tags = game:GetService("CollectionService")
+local Workspace = game:GetService("Workspace")
+local player = Players.LocalPlayer
+assert(player, "Leviathan Toolkit must run on the client")
+local playerGui = player:WaitForChild("PlayerGui", 15)
+assert(playerGui, "PlayerGui unavailable")
+local previous = playerGui:FindFirstChild("LeviathanToolkit")
+if previous then
+    local shutdown = previous:FindFirstChild("Shutdown")
+    if shutdown and shutdown:IsA("BindableEvent") then shutdown:Fire(); task.wait() end
+    previous:Destroy()
+end
+
+local function module(parent, name)
+    local obj = parent and parent:FindFirstChild(name)
+    if not obj or not obj:IsA("ModuleScript") then return nil end
+    local ok, value = pcall(require, obj)
+    if ok and type(value) == "table" then return value end
+    return nil
+end
+local shared = RS:FindFirstChild("Shared")
+local World = module(shared, "WorldConfig")
+local Combat = module(shared, "CombatConfig")
+local Species = module(shared, "CreatureDefinitions")
+local Abilities = module(shared, "AbilityDefinitions")
+local AbilityUpgrades = module(shared, "AbilityUpgradeConfig")
+local Rewards = module(shared, "RewardsConfig")
+local FoodMagnet = module(shared, "FoodMagnet")
+local Upgrades = module(shared, "UpgradeDefinitions")
+local Progression = module(shared, "ProgressionConfig")
+local controllers = player:FindFirstChild("PlayerScripts")
+controllers = controllers and controllers:FindFirstChild("Controllers")
+local CameraController = module(controllers, "CameraController")
+local TouchControls = module(controllers, "TouchControls")
+local uiFolder = controllers and controllers.Parent:FindFirstChild("UI")
+local PixelUI = module(uiFolder, "PixelUI")
+local WINDUI_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/d2c9bac5f96f997418d680d19cb759892542e492/dist/main.lua"
+local loaded, WindUI = pcall(function()
+    assert(type(loadstring) == "function", "loadstring is required")
+    local source = game:HttpGet(WINDUI_URL)
+    local chunk, err = loadstring(source)
+    assert(chunk, err)
+    return chunk()
+end)
+assert(loaded and type(WindUI) == "table", "Could not load WindUI: " .. tostring(WindUI))
+
+local cfg = {
+    farm = false, hunt = false, bite = false, ability = false,
+    speed = false, noclip = false, esp = false, rewards = false,
+    flee = false, sweep = false, evolve = false,
+    weakerOnly = true, speedMultiplier = 5, radius = 1200,
+    healthFloor = 25, threatRange = 100,
+    sweepRadius = 90,
+}
+local activeFlags = {"farm", "hunt", "bite", "ability", "speed", "noclip", "esp", "rewards", "flee", "sweep", "evolve"}
+local s = {
+    alive = true, dead = false, visible = true, status = "Ready. Choose a feature.",
+    connections = {}, jobs = {}, buttons = {}, food = {}, foodConnections = {},
+    ignored = setmetatable({}, {__mode = "k"}),
+    collision = setmetatable({}, {__mode = "k"}), highlights = {},
+    started = os.clock(), foodCount = 0, confirmations = 0,
+    lastFood = -math.huge, lastBite = 0, lastAbility = 0,
+    lastError = "", errorAt = -math.huge, lastThreatScan = -math.huge,
+}
+local Window, speedControl
+local gui = Instance.new("ScreenGui")
+gui.Name, gui.ResetOnSpawn, gui.DisplayOrder = "LeviathanToolkit", false, 1000
+gui.Parent = playerGui
+local shutdown = Instance.new("BindableEvent")
+shutdown.Name, shutdown.Parent = "Shutdown", gui
+local resetFeatures, disposeToolkit, refreshButtons
+
+local function connect(signal, fn)
+    local c = signal:Connect(fn); table.insert(s.connections, c); return c
+end
+local function report(err)
+    local message = tostring(err):sub(1, 160)
+    if message == s.lastError and os.clock() - s.errorAt < 5 then return end
+    s.lastError, s.errorAt = message, os.clock()
+    warn("[Leviathan Toolkit] " .. message)
+end
+local function guard(fn)
+    return function(...)
+        if not s.alive then return end
+        local ok, err = pcall(fn, ...)
+        if not ok then report(err) end
+    end
+end
+local function remote(name, class)
+    local folder = RS:FindFirstChild("Remotes")
+    local r = folder and folder:FindFirstChild(name)
+    return r and r:IsA(class) and r or nil
+end
+local function fire(name, ...)
+    local r = remote(name, "RemoteEvent")
+    if not r then s.status = "Missing remote: " .. name; return end
+    r:FireServer(...)
+end
+local function invoke(name, ...)
+    if s.jobs[name] then return end
+    local r = remote(name, "RemoteFunction")
+    if not r then s.status = "Missing remote: " .. name; return end
+    local args = table.pack(...)
+    -- Assign a token before scheduling: even an immediate return cannot leave a stale busy flag.
+    local token = {}; s.jobs[name] = token
+    token.thread = task.spawn(function()
+        local ok, result = pcall(function() return r:InvokeServer(table.unpack(args, 1, args.n)) end)
+        if s.jobs[name] == token then s.jobs[name] = nil end
+        if not s.alive then return end
+        if not ok then report(result) else s.status = name .. " replied; check the game's reward display." end
+    end)
+end
+local function character()
+    local c = player.Character; return c, c and c.PrimaryPart
+end
+local function definition(model)
+    return Species and model and Species.Get(model:GetAttribute("SpeciesId")) or nil
+end
+local function living(c, root)
+    return c and root and root.Parent and not s.dead and c:GetAttribute("Dead") ~= true
+        and (tonumber(c:GetAttribute("Health")) or 1) > 0 and player:GetAttribute("InMenu") ~= true
+end
+local function hpPercent(c)
+    local hp, max = tonumber(c:GetAttribute("Health")), tonumber(c:GetAttribute("MaxHealth"))
+    return hp and max and max > 0 and hp / max * 100 or 100
+end
+local function blocked(c)
+    local now = Workspace:GetServerTimeNow()
+    for _, name in ipairs({"StunUntil", "FearUntil", "PullUntil", "BurrowUntil", "ShoveUntil"}) do
+        if (tonumber(c:GetAttribute(name)) or 0) > now then return true end
+    end
+    return false
+end
+local function inputBlocked()
+    return Input:GetFocusedTextBox() ~= nil or player:GetAttribute("Freecam") == true
+        or (PixelUI and PixelUI.OpenModal and PixelUI.OpenModal() ~= nil)
+end
+local function manualInput()
+    if inputBlocked() then return Vector3.zero end
+    local camera = Workspace.CurrentCamera
+    local rotation = CameraController and CameraController.GetRotation and CameraController.GetRotation()
+        or (camera and camera.CFrame)
+    if not rotation then return Vector3.zero end
+    local function key(code) return Input:IsKeyDown(code) and 1 or 0 end
+    local touch = Vector3.zero
+    if TouchControls and TouchControls.Read then touch = TouchControls.Read() or touch end
+    local forward = key(Enum.KeyCode.W) - key(Enum.KeyCode.S) + touch.Z
+    local side = key(Enum.KeyCode.D) - key(Enum.KeyCode.A) + touch.X
+    local up = math.max(key(Enum.KeyCode.Space), key(Enum.KeyCode.E)) - key(Enum.KeyCode.Q) + touch.Y
+    local v = rotation.LookVector * forward + rotation.RightVector * side + Vector3.yAxis * up
+    return v.Magnitude > 0.001 and v.Unit or Vector3.zero
+end
+local function speedFor(c, boost)
+    local def = definition(c)
+    local move = def and def.movement or {}
+    local base = move.maxSpeed or 32
+    if Input:IsKeyDown(Enum.KeyCode.LeftShift) then base = move.burstSpeed or base end
+    local upgrade = Upgrades and Upgrades.Multiplier(player, "Speed") or 1
+    return math.clamp(base * upgrade * (boost and cfg.speedMultiplier or 1), 10, 600)
+end
+local function clearTarget()
+    s.target, s.kind, s.contactAt, s.lastDistance, s.progressAt = nil, nil, nil, nil, nil
+    s.foodSelectedAt = nil
+    s.facing = nil
+end
+local function restoreCollision()
+    for part, value in pairs(s.collision) do
+        if part.Parent then part.CanCollide = value end
+        s.collision[part] = nil
+    end
+    s.noclipPose, s.noclipCharacter, s.phaseNPC = nil, nil, false
+end
+local function clearHighlights()
+    for model, h in pairs(s.highlights) do h:Destroy(); s.highlights[model] = nil end
+end
+local function setFlag(key, value)
+    cfg[key] = value
+    if value and (key == "farm" or key == "hunt" or key == "sweep") then
+        cfg.speedMultiplier = 3
+        if speedControl then speedControl:Set(3) end
+    end
+    if value and (key == "farm" or key == "hunt" or key == "sweep") then
+        for _, other in ipairs({"farm", "hunt", "sweep"}) do if other ~= key then cfg[other] = false end end
+        clearTarget()
+    end
+    if not value and (key == "farm" or key == "hunt" or key == "sweep") then clearTarget() end
+    if key == "noclip" and not value then restoreCollision() end
+    if key == "esp" and not value then clearHighlights() end
+    if key == "flee" and not value then s.threat, s.escape = nil, nil end
+    if key == "weakerOnly" then clearTarget() end
+    if refreshButtons then refreshButtons() end
+end
+local function releaseMouse()
+    if CameraController and CameraController.SetMouseFree then
+        pcall(CameraController.SetMouseFree, "LeviathanToolkit", s.visible)
+    end
+end
+local function profile(model)
+    local root = model and model.PrimaryPart
+    if not root then return nil end
+    local def = definition(model)
+    return {root = root, tier = tonumber(model:GetAttribute("WildTier")) or (def and def.tier),
+        health = tonumber(model:GetAttribute("Health")), maxHealth = tonumber(model:GetAttribute("MaxHealth")),
+        size = root.Size.X}
+end
+local function weaker(model, c)
+    local a, b = profile(model), profile(c)
+    return a and b and a.tier and b.tier and a.maxHealth and b.maxHealth
+        and a.tier <= b.tier and a.maxHealth <= b.maxHealth * 0.85 and a.size <= b.size
+end
+local function stronger(model, c)
+    local a, b = profile(model), profile(c)
+    return a and b and ((a.tier and b.tier and a.tier > b.tier)
+        or a.size > b.size * 1.15
+        or (a.maxHealth and b.maxHealth and a.maxHealth > b.maxHealth * 1.2))
+end
+local function validEnemy(model)
+    return model:IsA("Model") and model.PrimaryPart and model ~= player.Character
+        and not model:GetAttribute("Dead") and not model:GetAttribute("Protected")
+        and (tonumber(model:GetAttribute("Health")) or 1) > 0
+        and (tonumber(model:GetAttribute("HiddenUntil")) or 0) <= Workspace:GetServerTimeNow()
+end
+local function npcOK(model, c)
+    return validEnemy(model) and not Players:GetPlayerFromCharacter(model) and model:GetAttribute("Wild") == true
+        and (not cfg.weakerOnly or weaker(model, c))
+end
+local function unsafePosition(position, c)
+    for _, model in ipairs(Tags:GetTagged("Creature")) do
+        if model:IsA("Model") and model.PrimaryPart and model ~= c
+            and model:GetAttribute("Wild") == true and not Players:GetPlayerFromCharacter(model)
+            and not model:GetAttribute("Dead") and (tonumber(model:GetAttribute("Health")) or 1) > 0
+            and stronger(model, c) then
+            local clearance = (position - model.PrimaryPart.Position).Magnitude
+                - model.PrimaryPart.Size.X / 2 - c.PrimaryPart.Size.X / 2
+            if clearance < cfg.threatRange then return true end
+        end
+    end
+    return false
+end
+local function chooseEnemy(c, root, radius)
+    local best, bestScore
+    for _, model in ipairs(Tags:GetTagged("Creature")) do
+        local eligible = npcOK(model, c) and not unsafePosition(model.PrimaryPart.Position, c)
+        if eligible and (s.ignored[model] or 0) <= os.clock() then
+            local d = (model.PrimaryPart.Position - root.Position).Magnitude
+            if d <= radius then
+                local score = d + (tonumber(model:GetAttribute("Health")) or 100) * 0.03
+                if not bestScore or score < bestScore then best, bestScore = model, score end
+            end
+        end
+    end
+    return best
+end
+local refreshFoodTarget
+local function syncFoodFolder()
+    local folder = Workspace:FindFirstChild("Food")
+    if folder == s.foodFolder then return end
+    for _, c in ipairs(s.foodConnections) do c:Disconnect() end
+    s.foodConnections, s.food, s.foodCount, s.foodFolder = {}, {}, 0, folder
+    if not folder then return end
+    local function add(part)
+        if part:IsA("BasePart") and not s.food[part] then s.food[part] = true; s.foodCount = s.foodCount + 1 end
+    end
+    local function remove(part)
+        if s.food[part] then s.food[part] = nil; s.foodCount = s.foodCount - 1 end
+        if s.kind == "food" and s.target == part then
+            clearTarget()
+            if refreshFoodTarget then refreshFoodTarget() end
+        end
+    end
+    table.insert(s.foodConnections, folder.ChildAdded:Connect(add))
+    table.insert(s.foodConnections, folder.ChildRemoved:Connect(remove))
+    for _, part in ipairs(folder:GetChildren()) do add(part) end
+end
+local function chooseFood(root, radius)
+    local best, score = nil, math.huge
+    local now = os.clock()
+    for part in pairs(s.food) do
+        if part.Parent == s.foodFolder and (s.ignored[part] or 0) <= now then
+            local offset = part.Position - root.Position
+            local d = offset.Magnitude
+            if d <= radius then
+                local turn = d > 0.01 and 1 - root.CFrame.LookVector:Dot(offset.Unit) or 0
+                local candidate = d + turn * math.min(d * 0.2, 12)
+                if candidate < score and not unsafePosition(part.Position, player.Character) then best, score = part, candidate end
+            end
+        end
+    end
+    return best
+end
+refreshFoodTarget = function(c, root)
+    if not c then c, root = character() end
+    if not s.alive or not (cfg.farm or cfg.sweep) then return nil end
+    if not living(c, root) or s.escape or blocked(c) or inputBlocked()
+        or hpPercent(c) < cfg.healthFloor or (cfg.sweep and manualInput().Magnitude > 0) then
+        if s.kind == "food" then clearTarget() end
+        return nil
+    end
+    local now = os.clock()
+    if s.kind == "food" and s.target then
+        local expired = s.foodSelectedAt and now - s.foodSelectedAt >= 0.5
+        if s.target.Parent ~= s.foodFolder or expired then
+            if expired then s.ignored[s.target] = now + 2 end
+            clearTarget()
+        end
+    end
+    if not s.target then
+        local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or cfg.radius)
+        if nextFood then
+            s.target, s.kind, s.foodSelectedAt = nextFood, "food", now
+        end
+    end
+    return s.kind == "food" and s.target or nil
+end
+local function targetPart()
+    local t = s.target
+    if not t or not t.Parent then return nil end
+    if s.kind == "food" then return t:IsA("BasePart") and t or nil end
+    return t:IsA("Model") and t.PrimaryPart or nil
+end
+local function biteReach(c, root, other)
+    local nose = World and World.NoseReach(c, root.Size.X / 2) or 0
+    return root.Size.X / 2 + other.Size.X / 2 + math.max(Combat and Combat.BiteReach or 5, nose)
+end
+local function rayParams(c, extra)
+    local p = RaycastParams.new()
+    p.FilterType, p.IgnoreWater, p.RespectCanCollide = Enum.RaycastFilterType.Exclude, true, true
+    p.FilterDescendantsInstances = extra and {c, extra} or {c}
+    return p
+end
+local function scanThreats(c, root)
+    if not (cfg.flee or cfg.farm or cfg.hunt) then s.threat, s.escape = nil, nil; return end
+    local now = os.clock()
+    if now - s.lastThreatScan < 0.1 then return end
+    s.lastThreatScan = now
+    local threats, away = {}, Vector3.zero
+    local nearest, closest = nil, math.huge
+    for _, model in ipairs(Tags:GetTagged("Creature")) do
+        if model:IsA("Model") and model.PrimaryPart and model ~= c
+            and model:GetAttribute("Wild") == true and not Players:GetPlayerFromCharacter(model)
+            and not model:GetAttribute("Dead") and (tonumber(model:GetAttribute("Health")) or 1) > 0
+            and stronger(model, c) then
+            local p = model.PrimaryPart
+            local offset = root.Position - p.Position
+            local edge = offset.Magnitude - root.Size.X / 2 - p.Size.X / 2
+            local threshold = s.escape and 250 or cfg.threatRange
+            if edge < threshold then
+                table.insert(threats, p)
+                away = away + (offset.Magnitude > 0.01 and offset.Unit or root.CFrame.LookVector * -1) / math.max(5, edge)
+                if edge < closest then nearest, closest = model, edge end
+            end
+        end
+    end
+    if not nearest then
+        -- Finish the escape before reacquiring anything: no turning back at the edge.
+        if s.escape and now < (s.escapeUntil or 0) then return end
+        s.threat, s.escape, s.escapeUntil = nil, nil, nil
+        return
+    end
+    if not s.escape then s.escapeUntil = now + 3 end
+    s.escapeUntil = math.max(s.escapeUntil or 0, now + 1)
+    s.threat = nearest
+    s.ignored[nearest] = now + 30
+    if s.target then s.ignored[s.target] = now + 30 end
+    clearTarget()
+    local desired = away.Magnitude > 0.001 and away.Unit or root.CFrame.LookVector * -1
+    local candidates = {desired, Vector3.xAxis, Vector3.xAxis * -1, Vector3.new(0, 0, 1), Vector3.new(0, 0, -1), Vector3.new(0, -0.5, 0)}
+    local best, bestScore = desired, -math.huge
+    for _, direction in ipairs(candidates) do
+        direction = direction.Unit
+        if not World or root.Position.Y + direction.Y * 70 < World.SeaLevel - root.Size.X / 2 then
+            local endpoint = root.Position + direction * 70
+            local clearance = math.huge
+            for _, p in ipairs(threats) do clearance = math.min(clearance, (endpoint - p.Position).Magnitude - p.Size.X / 2) end
+            local hit = not cfg.noclip and Workspace:Spherecast(root.Position, math.clamp(root.Size.X * 0.35, 0.5, 10), direction * 70, rayParams(c))
+            local score = clearance + direction:Dot(desired) * 15 - (hit and 150 or 0)
+            if score > bestScore then best, bestScore = direction, score end
+        end
+    end
+    s.escape = best
+    s.status = "Escaping stronger NPC: " .. nearest.Name
+end
+local function attack(c, root, enemy)
+    if not enemy or not enemy.PrimaryPart then return end
+    if not npcOK(enemy, c) then return end
+    local part, now = enemy.PrimaryPart, os.clock()
+    local offset = part.Position - root.Position
+    local direction = offset.Magnitude > 0.001 and offset.Unit or root.CFrame.LookVector
+    if Workspace:Raycast(root.Position, offset, rayParams(c, enemy)) then return end
+    local reach, def = biteReach(c, root, part), definition(c)
+    if (cfg.hunt or cfg.bite) and offset.Magnitude <= reach and now >= s.lastBite then
+        local cooldown = def and def.stats and def.stats.biteCooldown or (Combat and Combat.BiteCooldown or 0.45)
+        if Abilities and Abilities.BiteHaste then cooldown = cooldown * Abilities.BiteHaste(c) end
+        s.lastBite = now + math.max(0.2, cooldown)
+        fire("Bite", direction, enemy)
+    end
+    if cfg.ability and now >= s.lastAbility then
+        local ability = Abilities and Abilities.For and Abilities.For(c, def)
+        if not ability or ability.kind == "dash" or ability.kind == "burrow" then return end
+        local metres = Abilities.Metres and Abilities.Metres(c, ability) or 1
+        local mult = AbilityUpgrades and AbilityUpgrades.Multiplier(player, "Reach") or 1
+        if offset.Magnitude > reach + (ability.range or 0) * metres * mult then return end
+        if (tonumber(c:GetAttribute("JamUntil")) or 0) > Workspace:GetServerTimeNow() then return end
+        local cooldownMult = AbilityUpgrades and AbilityUpgrades.Multiplier(player, "Cooldown") or 1
+        s.lastAbility = now + math.max(1, (ability.cooldown or 10) / math.max(0.01, cooldownMult))
+        local aim = offset
+        fire("UseAbility", aim.Magnitude > 0.001 and aim.Unit or direction, enemy)
+    end
+end
+local function brain()
+    local c, root = character()
+    if not living(c, root) then clearTarget(); s.status = "Waiting for your creature / Play."; return end
+    scanThreats(c, root)
+    if s.escape then return end
+    if blocked(c) then clearTarget(); s.status = "Paused by a movement status."; return end
+    if hpPercent(c) < cfg.healthFloor then clearTarget(); s.status = "Low HP: farming and attacks paused."; return end
+    if inputBlocked() then return end
+    local part = targetPart()
+    if s.target and (not part or (part.Position - root.Position).Magnitude > cfg.radius
+        or (s.kind == "npc" and not npcOK(s.target, c))
+        or (s.kind == "food" and s.target.Parent ~= s.foodFolder)) then clearTarget() end
+    if not s.target then
+        if cfg.farm or (cfg.sweep and manualInput().Magnitude == 0) then
+            refreshFoodTarget(c, root)
+        elseif cfg.hunt then s.target, s.kind = chooseEnemy(c, root, cfg.radius), "npc" end
+    end
+    s.status = s.target and ("Target: " .. s.target.Name) or "Ready / no eligible nearby target."
+    if cfg.hunt or cfg.bite or cfg.ability then
+        attack(c, root, s.kind == "npc" and s.target or chooseEnemy(c, root, math.min(cfg.radius, 180 + root.Size.X)))
+    end
+end
+local function setRootPose(c, root, pose)
+    c:PivotTo(pose * root.CFrame:Inverse() * c:GetPivot())
+end
+local function motors(root, velocity, facing)
+    local motor = root:FindFirstChild("SwimVelocity")
+    if motor and motor:IsA("LinearVelocity") then
+        local attachment = motor.RelativeTo == Enum.ActuatorRelativeTo.Attachment1 and motor.Attachment1 or motor.Attachment0
+        motor.VectorVelocity = motor.RelativeTo == Enum.ActuatorRelativeTo.World and velocity
+            or (attachment and attachment.WorldCFrame:VectorToObjectSpace(velocity) or velocity)
+    end
+    if facing and facing.Magnitude > 0.001 then
+        local align = root:FindFirstChild("SwimOrientation")
+        if align and align:IsA("AlignOrientation") then
+            local up = math.abs(facing.Unit:Dot(Vector3.yAxis)) > 0.98 and Vector3.xAxis or Vector3.yAxis
+            align.CFrame = CFrame.lookAt(Vector3.zero, facing, up)
+        end
+    end
+end
+local function avoidObstacles(c, root, desired)
+    if cfg.noclip or desired.Magnitude < 0.01 then return desired end
+    local radius = math.clamp(root.Size.X * 0.35, 0.5, 12)
+    local distance = math.max(6, desired.Magnitude * 0.15 + radius)
+    local hit = Workspace:Spherecast(root.Position, radius, desired.Unit * distance, rayParams(c, s.target))
+    if not hit then return desired end
+    local direction = desired.Unit
+    local slide = direction - hit.Normal * direction:Dot(hit.Normal)
+    if slide.Magnitude > 0.15 then
+        local result = slide.Unit * math.min(desired.Magnitude, 70)
+        if not Workspace:Spherecast(root.Position, radius, result.Unit * 8, rayParams(c, s.target)) then return result end
+    end
+    -- Choose a clear side route instead of pushing into the same wall indefinitely.
+    for _, side in ipairs({Vector3.yAxis, Vector3.new(0, -1, 0), Vector3.xAxis, Vector3.new(0, 0, 1)}) do
+        if not Workspace:Spherecast(root.Position, radius, side * 15, rayParams(c, s.target)) then
+            return side * math.min(desired.Magnitude, 45)
+        end
+    end
+    return Vector3.zero
+end
+local function navigate(c, root, part)
+    local origin = s.kind == "food" and FoodMagnet and FoodMagnet.Head(c, root, root.Size.X / 2) or root.Position
+    local goal = part.Position
+    local delta = goal - origin
+    local distance = delta.Magnitude
+    local direction = distance > 0.001 and delta.Unit or root.CFrame.LookVector
+    local now = os.clock()
+    if not s.lastDistance or distance < s.lastDistance - 0.5 then
+        s.lastDistance, s.progressAt = distance, now
+    elseif s.progressAt and now - s.progressAt > 2.5 then
+        s.ignored[s.target] = now + 5; clearTarget()
+        s.status = "Skipping a stalled target."; return Vector3.zero
+    end
+    if s.kind == "food" then
+        local eat = FoodMagnet and FoodMagnet.Reach and FoodMagnet.Reach(c, root.Size.X / 2, part.Size.X) or root.Size.X / 2 + 3
+        if distance <= math.max(1, eat * 0.55) then
+            -- Wait only until confirmation/removal or the 500 ms target deadline.
+            return Vector3.zero
+        end
+        s.contactAt = nil
+        -- Long creatures can have their feeding point far ahead of the root.
+        -- Aim at the food while steering the root into place, including reversing
+        -- when the food is already between the root and the head.
+        local fromRoot = part.Position - root.Position
+        local aim = fromRoot.Magnitude > 0.001 and fromRoot.Unit or root.CFrame.LookVector
+        local headOffset = (origin - root.Position).Magnitude
+        local rootGoal = part.Position - aim * headOffset
+        local move = rootGoal - root.Position
+        s.facing = aim
+        return move.Magnitude > 0.001 and move.Unit * math.min(speedFor(c, true), move.Magnitude * 10) or Vector3.zero
+    end
+    local stop = 0
+    return direction * math.min(speedFor(c, true), math.max(0, distance - stop) * 8)
+end
+local function movement(dt)
+    local c, root = character()
+    s.command, s.facing = nil, nil
+    if not living(c, root) then s.noclipPose = nil; return end
+    local part = s.kind == "npc" and cfg.hunt and targetPart() or nil
+    local phaseNPC = part and npcOK(s.target, c)
+        and (part.Position - root.Position).Magnitude <= root.Size.X / 2 + part.Size.X / 2 + 12
+    local phase = cfg.noclip or phaseNPC
+    if not phase and s.noclipCharacter then restoreCollision() end
+    s.phaseNPC = phaseNPC == true
+    if phase then
+        if s.noclipCharacter ~= c then restoreCollision(); s.noclipCharacter = c; s.noclipPose = root.CFrame end
+        for _, part in ipairs(c:GetDescendants()) do
+            if part:IsA("BasePart") then
+                if s.collision[part] == nil then s.collision[part] = part.CanCollide end
+                part.CanCollide = false
+            end
+        end
+        -- Undo the game's local surface-rescue correction before planning the next small step.
+        if s.noclipPose then setRootPose(c, root, s.noclipPose) end
+    end
+    s.phaseNPC = phaseNPC == true
+    scanThreats(c, root)
+    if blocked(c) then s.noclipPose = nil; return end
+    local manual, desired = manualInput(), nil
+    if s.escape then
+        desired = s.escape * math.min(600, math.max(180, speedFor(c, true) * 1.5))
+    elseif not inputBlocked() and hpPercent(c) >= cfg.healthFloor then
+        if cfg.farm or cfg.sweep then refreshFoodTarget(c, root) end
+        local part = targetPart()
+        if part and ((s.kind == "npc" and not npcOK(s.target, c))) then
+            clearTarget(); part = nil
+        end
+        if cfg.sweep and manual.Magnitude > 0 then clearTarget(); part = nil end
+        if part and (cfg.farm or cfg.hunt or cfg.sweep) then
+            desired = navigate(c, root, part)
+        elseif cfg.farm or cfg.hunt or (cfg.sweep and manual.Magnitude == 0) then desired = Vector3.zero end
+
+    end
+    if not desired and (cfg.speed or cfg.noclip) then desired = manual * speedFor(c, cfg.speed) end
+    if not desired then return end
+    if World and root.Position.Y >= World.SeaLevel - root.Size.X / 2 and desired.Y > 0 then
+        desired = Vector3.new(desired.X, 0, desired.Z)
+    end
+    desired = avoidObstacles(c, root, desired)
+    s.command = desired
+    s.facing = s.facing or (desired.Magnitude > 0.001 and desired.Unit or nil)
+    if phase then
+        local pose = s.noclipPose or root.CFrame
+        local position = pose.Position + desired * math.clamp(dt, 0, 0.05)
+        if s.facing then
+            local up = math.abs(s.facing:Dot(Vector3.yAxis)) > 0.98 and Vector3.xAxis or Vector3.yAxis
+            pose = CFrame.lookAt(position, position + s.facing, up)
+        else pose = pose + (position - pose.Position) end
+        s.noclipPose = pose
+        setRootPose(c, root, pose)
+        root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+        motors(root, Vector3.zero, s.facing)
+    else motors(root, desired, s.facing) end
+end
+local function updateVisuals()
+    local c, root = character()
+    local wanted = {}
+    if cfg.esp and root then
+        local candidates = {}
+        for _, model in ipairs(Tags:GetTagged("Creature")) do
+            if model:IsA("Model") and model ~= c and model.PrimaryPart and not model:GetAttribute("Dead") then
+                local d = (model.PrimaryPart.Position - root.Position).Magnitude
+                if d <= cfg.radius then table.insert(candidates, {model = model, distance = d}) end
+            end
+        end
+        table.sort(candidates, function(a, b) return a.distance < b.distance end)
+        for i = 1, math.min(24, #candidates) do
+            local model = candidates[i].model
+            wanted[model] = true
+            if not s.highlights[model] then
+                local h = Instance.new("Highlight")
+                h.Name, h.Adornee, h.Parent = "ToolkitHighlight", model, gui
+                h.DepthMode, h.FillTransparency, h.OutlineTransparency = Enum.HighlightDepthMode.AlwaysOnTop, 0.85, 0
+                s.highlights[model] = h
+            end
+            local color = Players:GetPlayerFromCharacter(model) and Color3.fromRGB(255, 175, 80)
+                or (stronger(model, c) and Color3.fromRGB(255, 75, 85) or Color3.fromRGB(70, 235, 180))
+            s.highlights[model].OutlineColor, s.highlights[model].FillColor = color, color
+        end
+    end
+    for model, h in pairs(s.highlights) do if not wanted[model] then h:Destroy(); s.highlights[model] = nil end end
+
+end
+local function evolveTick()
+    if not cfg.evolve or not Progression or not Progression.Forms then return end
+    local c, root = character()
+    if not living(c, root) or blocked(c) or s.escape or player:GetAttribute("InCombat")
+        or inputBlocked() or hpPercent(c) < cfg.healthFloor then return end
+    local current = player:GetAttribute("FormId") or c:GetAttribute("SpeciesId")
+    local form = Progression.Forms[current]
+    if not form then return end
+    local owned, levels = {}, {}
+    for id in tostring(player:GetAttribute("OwnedForms") or ""):gmatch("[^,]+") do owned[id] = true end
+    for id, level in tostring(player:GetAttribute("FormLevels") or ""):gmatch("([^,:]+):([^,]+)") do levels[id] = tonumber(level) or 0 end
+    local biomass = tonumber(player:GetAttribute("Biomass")) or 0
+    local best, cost
+    for _, id in ipairs(form.next or {}) do
+        if not owned[id] and Progression.Forms[id] and not Progression.PassFor(id)
+            and Progression.WornHere(id) and Progression.MissingNeeded(id, owned) == 0
+            and Progression.RebirthsShort(id, Progression.RebirthsOf(player)) == 0 then
+            local requiredLevel, price = Progression.Requirements(id, owned)
+            local parentLevel = 0
+            for parentId, parent in pairs(Progression.Forms) do
+                for _, child in ipairs(parent.next or {}) do
+                    if child == id then parentLevel = math.max(parentLevel, levels[parentId] or 0) end
+                end
+            end
+            if parentLevel >= requiredLevel and biomass >= price and (not cost or price < cost or (price == cost and id < best)) then
+                best, cost = id, price
+            end
+        end
+    end
+    if best then fire("Evolve", best) end
+end
+local function rewardsTick()
+    if not cfg.rewards or not Rewards then return end
+    local last = tonumber(player:GetAttribute("DailyLast"))
+    if last and Rewards.DayNumber and last < Rewards.DayNumber(Workspace:GetServerTimeNow()) then invoke("Rewards", "daily"); return end
+    local start = tonumber(player:GetAttribute("PlaytimeStart"))
+    local claimed = tonumber(player:GetAttribute("PlaytimeClaimed")) or 0
+    if not start or not Rewards.PlaytimeIsClaimed then return end
+    for i, reward in ipairs(Rewards.Playtime or {}) do
+        if not Rewards.PlaytimeIsClaimed(claimed, i) and Workspace:GetServerTimeNow() - start >= reward.minutes * 60 then
+            invoke("Rewards", "playtime"); return
+        end
+    end
+end
+resetFeatures = function()
+    for _, key in ipairs(activeFlags) do cfg[key] = false end
+    clearTarget(); restoreCollision(); clearHighlights()
+    s.threat, s.escape, s.command, s.facing = nil, nil, nil, nil
+    for name, token in pairs(s.jobs) do if token.thread then pcall(task.cancel, token.thread) end; s.jobs[name] = nil end
+    local _, root = character()
+    if root then motors(root, Vector3.zero); root.AssemblyLinearVelocity = Vector3.zero end
+    s.status = "All active features stopped."
+    if refreshButtons then refreshButtons() end
+end
+disposeToolkit = function(fromWindow)
+    if not s.alive then return end
+    resetFeatures(); s.alive = false
+    Run:UnbindFromRenderStep("LeviathanToolkitMovement")
+    s.visible = false; releaseMouse()
+    for _, c in ipairs(s.connections) do c:Disconnect() end
+    for _, c in ipairs(s.foodConnections) do c:Disconnect() end
+    if Window and not fromWindow then pcall(function() Window:Destroy() end) end
+    gui:Destroy()
+end
+
+Window = WindUI:CreateWindow({Title = "Leviathan Toolkit", Author = "WindUI", Folder = "LeviathanToolkit",
+    Icon = "fish", Theme = "Dark", Size = UDim2.fromOffset(660, 520), SideBarWidth = 165,
+    ToggleKey = Enum.KeyCode.RightShift, Resizable = true})
+assert(Window, "Could not create the WindUI window")
+local tabs = {
+    farm = Window:Tab({Title = "Autofarm", Icon = "fish"}),
+    combat = Window:Tab({Title = "Combat", Icon = "swords"}),
+    movement = Window:Tab({Title = "Movement", Icon = "navigation"}),
+    rewards = Window:Tab({Title = "Rewards", Icon = "gift"}),
+}
+local function button(tab, label, callback, desc)
+    return tab:Button({Title = label, Desc = desc, Callback = guard(callback)})
+end
+local function toggle(tab, key, label, desc)
+    s.buttons[key] = tab:Toggle({Title = label, Desc = desc, Value = cfg[key], Callback = guard(function(value)
+        if cfg[key] ~= value then setFlag(key, value) end
+    end)})
+end
+refreshButtons = function()
+    for key, control in pairs(s.buttons) do control:Set(cfg[key], false) end
+end
+local function slider(tab, key, label, low, high, step, desc)
+    return tab:Slider({Title = label, Desc = desc, Step = step, Value = {Min = low, Max = high, Default = cfg[key]},
+        Callback = guard(function(value)
+            local n = tonumber(value)
+            if n and n == n and math.abs(n) < math.huge then cfg[key] = math.clamp(n, low, high) end
+        end)})
+end
+button(tabs.farm, "Start Fast Food Farm", function()
+    setFlag("farm", true); setFlag("speed", true); setFlag("flee", true)
+    s.status = "Fast food farm running; stronger-NPC escape enabled."
+end, "One click: fast swimming + food farming + escape. No target teleports.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Skips uncollected targets after 500 ms. Immediately selects the next food after collection.")
+toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims into eligible NPCs and attacks. Skips the current target and fully retreats when a stronger NPC approaches.")
+toggle(tabs.farm, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
+toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
+button(tabs.farm, "Stop Farming", function() setFlag("farm", false); setFlag("sweep", false); setFlag("hunt", false) end)
+toggle(tabs.combat, "weakerOnly", "Weaker NPCs Only", "Default ON: no higher tier, no larger body and at least 15% less maximum HP. Unknown stats are skipped.")
+toggle(tabs.combat, "bite", "Auto Attack", "Automatically bites nearby eligible NPCs. NPC farming attacks its selected target.")
+toggle(tabs.combat, "ability", "Auto Combat Ability", "Uses your equipped combat ability on the active NPC target. Normal cooldowns apply.")
+toggle(tabs.movement, "speed", "Fast Swim", "Direct movement override for WASD / Space / E / Q. Left Shift uses burst speed.")
+speedControl = slider(tabs.movement, "speedMultiplier", "Swim Speed Multiplier", 1, 20, 0.5, "You get set back by the anti-cheat if you make it too fast. Controls both manual swimming and farming.")
+toggle(tabs.movement, "noclip", "Noclip", "Detected")
+toggle(tabs.movement, "flee", "Escape Stronger NPCs", "Manual escape mode. Both autofarms always avoid and flee stronger NPCs automatically.")
+button(tabs.movement, "Save Current Position", function()
+    local _, root = character(); if root then s.mark = root.CFrame; s.status = "Position saved." end
+end)
+button(tabs.movement, "Return to Saved Position", function()
+    local c, root = character()
+    if living(c, root) and s.mark then
+        setFlag("farm", false); setFlag("hunt", false); setFlag("sweep", false)
+        setRootPose(c, root, s.mark); s.noclipPose = cfg.noclip and s.mark or nil
+        motors(root, Vector3.zero); root.AssemblyLinearVelocity = Vector3.zero; s.command = nil
+        s.status = "Returned to saved position."
+    else s.status = "Save a position and spawn first." end
+end, "Manual return only. Farming never teleports to a target.")
+toggle(tabs.movement, "esp", "Creature ESP", "Green: NPCs. Red: stronger NPCs. Orange: players. Up to 24 loaded creatures.")
+toggle(tabs.rewards, "rewards", "Auto Daily + Playtime")
+button(tabs.rewards, "Claim Daily Reward", function() invoke("Rewards", "daily") end)
+button(tabs.rewards, "Claim Playtime Rewards", function() invoke("Rewards", "playtime") end)
+button(tabs.rewards, "Use Ready Free Spin", function()
+    local at = tonumber(player:GetAttribute("FreeSpinAt"))
+    if at and at <= Workspace:GetServerTimeNow() then invoke("WheelSpin") else s.status = "No free spin ready." end
+end)
+Window:OnOpen(function() s.visible = true; if s.alive then releaseMouse() end end)
+Window:OnClose(function() s.visible = false; releaseMouse() end)
+Window:OnDestroy(function() if s.alive then disposeToolkit(true) end end)
+connect(shutdown.Event, disposeToolkit)
+connect(player.CharacterAdded, function()
+    s.dead = false; clearTarget(); restoreCollision()
+    s.lastBite, s.lastAbility, s.lastThreatScan = 0, 0, -math.huge
+    s.threat, s.escape, s.command = nil, nil, nil
+end)
+local combatEvent = remote("CombatEvent", "RemoteEvent")
+if combatEvent then connect(combatEvent.OnClientEvent, function(kind)
+    if kind == "died" then s.dead = true; clearTarget(); restoreCollision(); s.command = nil end
+end) end
+local foodEvent = remote("FoodEaten", "RemoteEvent")
+if foodEvent then connect(foodEvent.OnClientEvent, function(position)
+    s.confirmations, s.lastFood = s.confirmations + 1, os.clock()
+    local part = s.kind == "food" and targetPart()
+    -- A generic food event can refer to another item, so only advance a nearby target.
+    if part and typeof(position) == "Vector3" and (position - part.Position).Magnitude <= math.max(3, part.Size.X) then
+        s.ignored[s.target] = os.clock() + 2; clearTarget()
+        refreshFoodTarget()
+    end
+end) end
+syncFoodFolder()
+connect(Run.PreSimulation, guard(movement))
+Run:BindToRenderStep("LeviathanToolkitMovement", Enum.RenderPriority.Input.Value + 2, guard(function()
+    local c, root = character()
+    if not living(c, root) or blocked(c) then return end
+    -- CreatureSwim can overwrite the motor and locally rewind the root. Reapply the
+    -- last continuous pose/command after it, without adding another movement step.
+    if (cfg.noclip or s.phaseNPC) and s.noclipPose and s.noclipCharacter == c then
+        setRootPose(c, root, s.noclipPose)
+        root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+        motors(root, Vector3.zero, s.facing)
+    elseif s.command then motors(root, s.command, s.facing)
+
+    end
+end))
+local brainClock, visualClock, rewardClock, evolveClock = 0, 0, 0, 0
+connect(Run.Heartbeat, guard(function(dt)
+    brainClock, visualClock, rewardClock = brainClock + dt, visualClock + dt, rewardClock + dt
+    if brainClock >= 0.1 then brainClock = 0; brain() end
+    if visualClock >= 0.5 then visualClock = 0; syncFoodFolder(); updateVisuals() end
+    if rewardClock >= 15 then rewardClock = 0; rewardsTick() end
+    evolveClock = evolveClock + dt
+    if evolveClock >= 5 then evolveClock = 0; evolveTick() end
+end))
+refreshButtons(); releaseMouse(); updateVisuals()
