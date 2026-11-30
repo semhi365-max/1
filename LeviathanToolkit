@@ -1,13 +1,47 @@
+-- Visible startup diagnostics; independent of WindUI.
+local startupGui, startupLabel
+local startupStage = "Starting"
+local startupDone = false
+local function startupMessage(message)
+    startupStage = message
+    if startupLabel then startupLabel.Text = "Leviathan Toolkit\n" .. message end
+end
+local function startToolkit()
+    local localPlayer = game:GetService("Players").LocalPlayer
+    assert(localPlayer, "Run this script on the game client after joining.")
+    local parent = localPlayer:WaitForChild("PlayerGui", 15)
+    assert(parent, "PlayerGui did not load.")
+    local old = parent:FindFirstChild("LeviathanToolkitStartup")
+    if old then old:Destroy() end
+    startupGui = Instance.new("ScreenGui")
+    startupGui.Name = "LeviathanToolkitStartup"
+    startupGui.ResetOnSpawn = false
+    startupGui.DisplayOrder = 10000
+    startupGui.Parent = parent
+    startupLabel = Instance.new("TextLabel")
+    startupLabel.Size = UDim2.fromOffset(580, 150)
+    startupLabel.Position = UDim2.new(0.5, -290, 0, 30)
+    startupLabel.BackgroundColor3 = Color3.fromRGB(22, 25, 32)
+    startupLabel.TextColor3 = Color3.fromRGB(240, 240, 240)
+    startupLabel.TextSize = 17
+    startupLabel.TextWrapped = true
+    startupLabel.Parent = startupGui
+    startupMessage("Loading game modules...")
+    if task.delay then task.delay(20, function()
+        if not startupDone and startupLabel and startupLabel.Parent then
+            startupLabel.Text = "Leviathan Toolkit\nStill waiting: " .. startupStage .. "\nSend this message if loading does not finish."
+        end
+    end) end
 -- Leviathan Toolkit / WindUI
--- Food targets expire 500 ms after selection; collection/removal selects the next target immediately.
+-- Food targets expire after 500 ms without approach progress; collection retargets immediately.
 -- Right Shift: show/hide. Use individual toggles to stop features.
--- Minimal English menu; no System/Status panels. Auto Attack and target-body phasing.
+-- Minimal English menu; no biome options or System/Status panels.
 -- All farming uses continuous swimming. No target teleports; clear water and auto-respawn removed.
 -- Start Fast Food Farm enables farming, speed boost and stronger-NPC avoidance in one click.
 -- One speed slider controls manual swimming and farm travel. Autofarm starts at 3x; capped at 600 studs/s.
 -- WASD, Space/E up, Q down, Left Shift sprint. Touch input is used when available.
 -- Noclip uses small continuous position steps and reapplies its pose after CreatureSwim,
--- because the dump's controller has independent obstacle casts and surface rescue.
+-- only when explicitly enabled. NPC farming does not force root poses.
 -- Server authority/corrections may still reject client movement. No live-game testing.
 -- Weaker-only NPC filter requires known lower max HP, no larger body and no higher tier.
 -- This is a conservative heuristic, not a damage/survival guarantee.
@@ -38,6 +72,7 @@ end
 local function module(parent, name)
     local obj = parent and parent:FindFirstChild(name)
     if not obj or not obj:IsA("ModuleScript") then return nil end
+    startupMessage("Loading module: " .. name)
     local ok, value = pcall(require, obj)
     if ok and type(value) == "table" then return value end
     return nil
@@ -50,7 +85,6 @@ local Abilities = module(shared, "AbilityDefinitions")
 local AbilityUpgrades = module(shared, "AbilityUpgradeConfig")
 local Rewards = module(shared, "RewardsConfig")
 local FoodMagnet = module(shared, "FoodMagnet")
-local Biomes = module(shared, "BiomeDefinitions")
 local Boss = module(shared, "BossConfig")
 local Waves = module(shared, "WavesRunConfig")
 local Upgrades = module(shared, "UpgradeDefinitions")
@@ -62,11 +96,13 @@ local TouchControls = module(controllers, "TouchControls")
 local uiFolder = controllers and controllers.Parent:FindFirstChild("UI")
 local PixelUI = module(uiFolder, "PixelUI")
 local WINDUI_URL = "https://raw.githubusercontent.com/Footagesus/WindUI/d2c9bac5f96f997418d680d19cb759892542e492/dist/main.lua"
+startupMessage("Downloading WindUI...")
 local loaded, WindUI = pcall(function()
     assert(type(loadstring) == "function", "loadstring is required")
     local source = game:HttpGet(WINDUI_URL)
     local chunk, err = loadstring(source)
     assert(chunk, err)
+    startupMessage("Initializing WindUI...")
     return chunk()
 end)
 assert(loaded and type(WindUI) == "table", "Could not load WindUI: " .. tostring(WindUI))
@@ -74,12 +110,12 @@ assert(loaded and type(WindUI) == "table", "Could not load WindUI: " .. tostring
 local cfg = {
     farm = false, hunt = false, bite = false, ability = false,
     speed = false, noclip = false, esp = false, rewards = false,
-    flee = false, sweep = false, evolve = false, boss = false, waves = false, travel = false,
+    flee = false, sweep = false, evolve = false, boss = false, waves = false,
     weakerOnly = true, speedMultiplier = 3.5, radius = 1200,
     healthFloor = 25, threatRange = 100,
-    sweepRadius = 90, foodBiome = "All", npcBiome = "All", travelBiome = "All",
+    sweepRadius = 90,
 }
-local activeFlags = {"farm", "hunt", "bite", "ability", "speed", "noclip", "esp", "rewards", "flee", "sweep", "evolve", "boss", "waves", "travel"}
+local activeFlags = {"farm", "hunt", "bite", "ability", "speed", "noclip", "esp", "rewards", "flee", "sweep", "evolve", "boss", "waves"}
 local s = {
     alive = true, dead = false, visible = true, status = "Ready. Choose a feature.",
     connections = {}, jobs = {}, buttons = {}, food = {}, foodConnections = {},
@@ -199,8 +235,8 @@ local function speedFor(c, boost)
 end
 local function clearTarget()
     s.target, s.kind, s.contactAt, s.lastDistance, s.progressAt = nil, nil, nil, nil, nil
-    s.foodSelectedAt = nil
-    s.facing, s.targetHP, s.repositionUntil, s.repositionAt = nil, nil, nil, nil
+    s.foodSelectedAt, s.foodDistance = nil, nil
+    s.facing, s.targetHP, s.damageAt, s.repositionUntil, s.repositionAt = nil, nil, nil, nil, nil
 end
 local function restoreCollision()
     for part, value in pairs(s.collision) do
@@ -214,15 +250,35 @@ local function clearHighlights()
 end
 local function setFlag(key, value)
     cfg[key] = value
-    if value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves" or key == "travel") then
+    if not value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves") then
+        clearTarget(); restoreCollision()
+        s.command, s.escape, s.threat, s.facing = nil, nil, nil, nil
+        s.escapeUntil = nil
+        local _, root = character()
+        if root then
+            local motor = root:FindFirstChild("SwimVelocity")
+            if motor then motor.VectorVelocity = Vector3.zero end
+            root.AssemblyLinearVelocity = Vector3.zero
+        end
+    end
+    if value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves") then
         cfg.speedMultiplier = 3
         if speedControl then speedControl:Set(3) end
     end
-    if value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves" or key == "travel") then
-        for _, other in ipairs({"farm", "hunt", "sweep", "boss", "waves", "travel"}) do if other ~= key then cfg[other] = false end end
+    if value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves") then
+        for _, other in ipairs({"farm", "hunt", "sweep", "boss", "waves"}) do if other ~= key then cfg[other] = false end end
         clearTarget()
     end
-    if not value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves" or key == "travel") then clearTarget() end
+    if not value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves") then clearTarget() end
+    if not value and (key == "speed" or key == "noclip" or key == "flee") then
+        s.command, s.facing = nil, nil
+        local _, root = character()
+        if root then
+            local motor = root:FindFirstChild("SwimVelocity")
+            if motor and motor:IsA("LinearVelocity") then motor.VectorVelocity = Vector3.zero end
+            root.AssemblyLinearVelocity = Vector3.zero
+        end
+    end
     if key == "noclip" and not value then restoreCollision() end
     if key == "esp" and not value then clearHighlights() end
     if key == "flee" and not value then s.threat, s.escape = nil, nil end
@@ -246,27 +302,6 @@ local function creatures()
     end
     s.creatureCache, s.creatureRefresh = list, os.clock() + 0.3
     return list
-end
-local function inBiome(position, id)
-    if id == "All" then return true end
-    local biome = Biomes and Biomes.Biomes and Biomes.Biomes[id]
-    if not biome then return false end
-    local offset = position - biome.center
-    if offset.X * offset.X + offset.Z * offset.Z <= biome.radius * biome.radius then return true end
-    for _, area in ipairs(biome.extraAreas or {}) do
-        offset = position - area.center
-        local radius = area.radius or (area.fade and area.fade.Max) or biome.radius
-        if offset.X * offset.X + offset.Z * offset.Z <= radius * radius then return true end
-    end
-    return false
-end
-local function biomeGoal(root, id)
-    local b = Biomes and Biomes.Biomes and Biomes.Biomes[id]
-    if not b then return nil end
-    local y = b.center.Y ~= 0 and b.center.Y or root.Position.Y
-    if World and World.FloorAt then y = math.max(y, World.FloorAt(b.center.X, b.center.Z) + root.Size.X + 12) end
-    if World then y = math.min(y, World.SeaLevel - root.Size.X - 10) end
-    return Vector3.new(b.center.X, y, b.center.Z)
 end
 local function combatPart(model, position)
     return Boss and Boss.NearestPart and Boss.NearestPart(model, position) or model.PrimaryPart
@@ -331,7 +366,7 @@ end
 local function chooseEnemy(c, root, radius)
     local best, bestScore
     for _, model in ipairs(creatures()) do
-        local eligible = npcOK(model, c) and (cfg.boss or cfg.waves or (inBiome(model.PrimaryPart.Position, cfg.npcBiome) and not unsafePosition(model.PrimaryPart.Position, c)))
+        local eligible = npcOK(model, c) and (cfg.boss or cfg.waves or (not unsafePosition(model.PrimaryPart.Position, c)))
         if eligible and (s.ignored[model] or 0) <= os.clock() then
             local d = (model.PrimaryPart.Position - root.Position).Magnitude
             if d <= radius then
@@ -367,7 +402,7 @@ local function chooseFood(root, radius)
     local best, score = nil, math.huge
     local now = os.clock()
     for part in pairs(s.food) do
-        if part.Parent == s.foodFolder and (s.ignored[part] or 0) <= now and inBiome(part.Position, cfg.foodBiome) then
+        if part.Parent == s.foodFolder and (s.ignored[part] or 0) <= now then
             local offset = part.Position - root.Position
             local d = offset.Magnitude
             if d <= radius then
@@ -389,6 +424,10 @@ refreshFoodTarget = function(c, root)
     end
     local now = os.clock()
     if s.kind == "food" and s.target then
+        local distance = (s.target.Position - root.Position).Magnitude
+        if not s.foodDistance or distance < s.foodDistance - 0.5 then
+            s.foodDistance, s.foodSelectedAt = distance, now
+        end
         local expired = s.foodSelectedAt and now - s.foodSelectedAt >= 0.5
         if s.target.Parent ~= s.foodFolder or expired then
             if expired then s.ignored[s.target] = now + 2 end
@@ -399,6 +438,7 @@ refreshFoodTarget = function(c, root)
         local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or cfg.radius)
         if nextFood then
             s.target, s.kind, s.foodSelectedAt = nextFood, "food", now
+            s.foodDistance = (nextFood.Position - root.Position).Magnitude
         end
     end
     return s.kind == "food" and s.target or nil
@@ -566,7 +606,10 @@ local function navigate(c, root, part)
     local direction = distance > 0.001 and delta.Unit or root.CFrame.LookVector
     local now = os.clock()
     local hp = s.kind == "npc" and tonumber(s.target:GetAttribute("Health"))
-    if hp and (not s.targetHP or hp < s.targetHP) then s.progressAt = now; s.targetHP = hp end
+    if hp then
+        if s.targetHP and hp < s.targetHP then s.progressAt, s.damageAt = now, now end
+        s.targetHP = hp
+    end
     if not s.lastDistance or distance < s.lastDistance - 0.5 then
         s.lastDistance, s.progressAt = distance, now
     elseif s.progressAt and now - s.progressAt > (s.kind == "npc" and 8 or 2.5) then
@@ -600,7 +643,7 @@ local function navigate(c, root, part)
             return (direction * -1 + Vector3.yAxis * 0.4).Unit * math.min(45, speedFor(c, true))
         end
     end
-    local stop = (cfg.boss or cfg.waves) and biteReach(c, root, part) * 0.65 or 0
+    local stop = biteReach(c, root, part) * 0.55
     s.facing = direction
     return direction * math.min(speedFor(c, true), math.max(0, distance - stop) * 8)
 end
@@ -608,10 +651,8 @@ local function movement(dt)
     local c, root = character()
     s.command, s.facing = nil, nil
     if not living(c, root) then s.noclipPose = nil; return end
-    local part = s.kind == "npc" and cfg.hunt and targetPart() or nil
-    local phaseNPC = part and npcOK(s.target, c)
-        and (part.Position - root.Position).Magnitude <= root.Size.X / 2 + part.Size.X / 2 + 12
-    local phase = cfg.noclip or phaseNPC
+    local phaseNPC = false
+    local phase = cfg.noclip
     if not phase and s.noclipCharacter then restoreCollision() end
     s.phaseNPC = phaseNPC == true
     if phase then
@@ -643,32 +684,23 @@ local function movement(dt)
         elseif cfg.farm or cfg.hunt or cfg.boss or cfg.waves or (cfg.sweep and manual.Magnitude == 0) then desired = Vector3.zero end
 
     end
-    if not s.escape and not blocked(c) and not inputBlocked() and not s.target then
-        local id = cfg.travel and cfg.travelBiome or (cfg.farm and cfg.foodBiome or (cfg.hunt and cfg.npcBiome or "All"))
-        local goal = id ~= "All" and biomeGoal(root, id)
-        if goal then
-            local delta = goal - root.Position
-            if delta.Magnitude > 35 then desired = delta.Unit * math.min(speedFor(c, true), delta.Magnitude * 4)
-            elseif cfg.travel then cfg.travel = false; desired = Vector3.zero; refreshButtons() end
-        end
-    end
     if not desired and (cfg.speed or cfg.noclip) then desired = manual * speedFor(c, cfg.speed) end
     if not desired then return end
     if World and root.Position.Y >= World.SeaLevel - root.Size.X / 2 and desired.Y > 0 then
         desired = Vector3.new(desired.X, 0, desired.Z)
     end
     local now = os.clock()
-    if (cfg.farm or cfg.hunt or cfg.boss or cfg.waves or cfg.travel) and desired.Magnitude > 15 then
+    if (cfg.farm or cfg.hunt or cfg.boss or cfg.waves) and desired.Magnitude > 15 then
         if not s.motionAt then s.motionAt, s.motionPosition = now, root.Position end
         if now - s.motionAt >= 1 then
             local moving = (root.Position - s.motionPosition).Magnitude
             s.motionAt, s.motionPosition = now, root.Position
-            local dealingDamage = s.kind == "npc" and s.progressAt and now - s.progressAt < 1.5
+            local dealingDamage = s.kind == "npc" and s.damageAt and now - s.damageAt < 1.5
             if moving < 2 and not dealingDamage then
                 s.recoverUntil = now + 0.6
                 local backward = desired.Unit * -1
                 s.recoverDirection = (backward + Vector3.yAxis).Unit
-                if s.kind == "food" then clearTarget() end
+                if s.target then s.ignored[s.target] = now + 5; clearTarget() end
             end
         end
     else s.motionAt = nil end
@@ -789,6 +821,7 @@ disposeToolkit = function(fromWindow)
     gui:Destroy()
 end
 
+startupMessage("Building the menu...")
 Window = WindUI:CreateWindow({Title = "Leviathan Toolkit", Author = "WindUI", Folder = "LeviathanToolkit",
     Icon = "fish", Theme = "Dark", Size = UDim2.fromOffset(660, 520), SideBarWidth = 165,
     ToggleKey = Enum.KeyCode.RightShift, Resizable = true})
@@ -796,7 +829,10 @@ assert(Window, "Could not create the WindUI window")
 local tabs = {
     farm = Window:Tab({Title = "Autofarm", Icon = "fish"}),
     combat = Window:Tab({Title = "Combat", Icon = "swords"}),
+    encounters = Window:Tab({Title = "Bosses & Waves", Icon = "skull"}),
+    progression = Window:Tab({Title = "Evolution", Icon = "trending-up"}),
     movement = Window:Tab({Title = "Movement", Icon = "navigation"}),
+    visuals = Window:Tab({Title = "Visuals", Icon = "eye"}),
     rewards = Window:Tab({Title = "Rewards", Icon = "gift"}),
 }
 local function button(tab, label, callback, desc)
@@ -817,27 +853,15 @@ local function slider(tab, key, label, low, high, step, desc)
             if n and n == n and math.abs(n) < math.huge then cfg[key] = math.clamp(n, low, high) end
         end)})
 end
-local biomeNames = {"All"}
-for id in pairs(Biomes and Biomes.Biomes or {}) do table.insert(biomeNames, id) end
-table.sort(biomeNames)
-local function biomePicker(tab, title, key)
-    tab:Dropdown({Title = title, Values = biomeNames, Value = cfg[key], Callback = guard(function(value)
-        if value == "All" or (Biomes and Biomes.Biomes[value]) then cfg[key] = value; clearTarget() end
-    end)})
-end
-biomePicker(tabs.farm, "Food Biome", "foodBiome")
-biomePicker(tabs.farm, "NPC Biome", "npcBiome")
-toggle(tabs.farm, "boss", "Auto Boss", "Targets loaded bosses using their nearest hitbox. Ignores the weaker-only filter.")
-toggle(tabs.farm, "waves", "Waves Enemy Farm", "Targets loaded Waves enemies during a run. Join the run and choose cards in-game; this does not queue or buy anything.")
-biomePicker(tabs.movement, "Travel Biome", "travelBiome")
-toggle(tabs.movement, "travel", "Auto Travel", "Swims to the selected biome in this place. Does not teleport between worlds.")
+toggle(tabs.encounters, "boss", "Auto Boss", "Targets loaded bosses using their nearest hitbox. Ignores the weaker-only filter.")
+toggle(tabs.encounters, "waves", "Waves Enemy Farm", "Targets loaded Waves enemies during a run. Join the run and choose cards in-game; this does not queue or buy anything.")
 button(tabs.farm, "Start Fast Food Farm", function()
-    setFlag("farm", true); setFlag("speed", true); setFlag("flee", true)
+    setFlag("farm", true); setFlag("speed", true)
     s.status = "Fast food farm running; stronger-NPC escape enabled."
 end, "One click: fast swimming + food farming + escape. No target teleports.")
-toggle(tabs.farm, "farm", "Food Autofarm", "Skips uncollected targets after 500 ms. Immediately selects the next food after collection.")
-toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims into eligible NPCs and attacks. Skips the current target and fully retreats when a stronger NPC approaches.")
-toggle(tabs.farm, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Skips food after 500 ms without approach or collection progress. Immediately selects the next food after collection.")
+toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Skips the current target and fully retreats when a stronger NPC approaches.")
+toggle(tabs.progression, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
 toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
 button(tabs.farm, "Stop Farming", function() for _, key in ipairs({"farm", "sweep", "hunt", "boss", "waves"}) do setFlag(key, false) end end)
 toggle(tabs.combat, "weakerOnly", "Weaker NPCs Only", "Default ON: no higher tier, no larger body and at least 15% less maximum HP. Unknown stats are skipped.")
@@ -846,20 +870,20 @@ toggle(tabs.combat, "ability", "Auto Combat Ability", "Uses your equipped combat
 toggle(tabs.movement, "speed", "Fast Swim", "Direct movement override for WASD / Space / E / Q. Left Shift uses burst speed.")
 speedControl = slider(tabs.movement, "speedMultiplier", "Swim Speed Multiplier", 1, 20, 0.5, "You get set back by the anti-cheat if you make it too fast. Controls both manual swimming and farming.")
 toggle(tabs.movement, "noclip", "Noclip", "Detected")
-toggle(tabs.movement, "flee", "Escape Stronger NPCs", "Manual escape mode. Both autofarms always avoid and flee stronger NPCs automatically.")
+toggle(tabs.combat, "flee", "Escape Stronger NPCs", "Manual escape mode. Both autofarms always avoid and flee stronger NPCs automatically.")
 button(tabs.movement, "Save Current Position", function()
     local _, root = character(); if root then s.mark = root.CFrame; s.status = "Position saved." end
 end)
 button(tabs.movement, "Return to Saved Position", function()
     local c, root = character()
     if living(c, root) and s.mark then
-        setFlag("farm", false); setFlag("hunt", false); setFlag("sweep", false); setFlag("boss", false); setFlag("waves", false); setFlag("travel", false)
+        setFlag("farm", false); setFlag("hunt", false); setFlag("sweep", false); setFlag("boss", false); setFlag("waves", false)
         setRootPose(c, root, s.mark); s.noclipPose = cfg.noclip and s.mark or nil
         motors(root, Vector3.zero); root.AssemblyLinearVelocity = Vector3.zero; s.command = nil
         s.status = "Returned to saved position."
     else s.status = "Save a position and spawn first." end
 end, "Manual return only. Farming never teleports to a target.")
-toggle(tabs.movement, "esp", "Creature ESP", "Green: NPCs. Red: stronger NPCs. Orange: players. Up to 24 loaded creatures.")
+toggle(tabs.visuals, "esp", "Creature ESP", "Green: NPCs. Red: stronger NPCs. Orange: players. Up to 24 loaded creatures.")
 toggle(tabs.rewards, "rewards", "Auto Daily + Playtime")
 button(tabs.rewards, "Claim Daily Reward", function() invoke("Rewards", "daily") end)
 button(tabs.rewards, "Claim Playtime Rewards", function() invoke("Rewards", "playtime") end)
@@ -875,6 +899,7 @@ connect(player.CharacterAdded, function()
     s.dead = false; clearTarget(); restoreCollision()
     s.lastBite, s.lastAbility, s.lastThreatScan = 0, 0, -math.huge
     s.threat, s.escape, s.command = nil, nil, nil
+    s.escapeUntil, s.recoverUntil, s.motionAt, s.dangerCache = nil, nil, nil, nil
 end)
 local combatEvent = remote("CombatEvent", "RemoteEvent")
 if combatEvent then connect(combatEvent.OnClientEvent, function(kind)
@@ -915,3 +940,15 @@ connect(Run.Heartbeat, guard(function(dt)
     if evolveClock >= 5 then evolveClock = 0; guard(evolveTick)() end
 end))
 refreshButtons(); releaseMouse(); updateVisuals()
+
+end
+local startupOK, startupError = xpcall(startToolkit, function(err)
+    return tostring(err) .. (debug and debug.traceback and "\n" .. debug.traceback() or "")
+end)
+startupDone = true
+if startupOK then
+    if startupGui then startupGui:Destroy() end
+else
+    warn("[Leviathan Toolkit startup] " .. tostring(startupError))
+    startupMessage("Startup failed: " .. startupStage .. "\n" .. tostring(startupError):sub(1, 650))
+end
