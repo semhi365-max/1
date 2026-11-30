@@ -33,7 +33,7 @@ local function startToolkit()
         end
     end) end
 -- Leviathan Toolkit / WindUI
--- Food stays locked until removed; recovery retries the same orb without a time-based skip.
+-- One food target until removal or six seconds; timed-out orbs are excluded for ten seconds.
 -- Right Shift: show/hide. Use individual toggles to stop features.
 -- Minimal English menu; no biome options or System/Status panels.
 -- All farming uses continuous swimming. No target teleports; clear water and auto-respawn removed.
@@ -363,7 +363,7 @@ local function syncFoodFolder()
     if folder == s.foodFolder then return end
     for _, c in ipairs(s.foodConnections) do c:Disconnect() end
     s.foodConnections, s.food, s.foodCount, s.foodFolder = {}, {}, 0, folder
-    s.foodHomes, s.nextFoodScan = {}, nil
+    s.foodHomes, s.nextFoodScan, s.foodReconcileAt = {}, nil, nil
     if s.kind == "food" then clearTarget() end
     if not folder then return end
     local function add(part)
@@ -391,6 +391,25 @@ local function chooseFood(root, radius)
     local now = os.clock()
     if now < (s.nextFoodScan or 0) then return nil end
     s.nextFoodScan = now + 0.15
+    -- Reconcile streamed/new food when idle, without scanning every physics frame.
+    if s.foodFolder and now >= (s.foodReconcileAt or 0) then
+        s.foodReconcileAt = now + 1
+        for _, part in ipairs(s.foodFolder:GetChildren()) do
+            if part:IsA("BasePart") then
+                local trail = part:FindFirstChild("PullTrail")
+                if not s.food[part] or not (trail and trail.Enabled) then
+                    s.foodHomes[part] = part.Position
+                end
+                s.food[part] = true
+            end
+        end
+        local count = 0
+        for part in pairs(s.food) do
+            if part.Parent ~= s.foodFolder then s.food[part], s.foodHomes[part] = nil, nil
+            else count = count + 1 end
+        end
+        s.foodCount = count
+    end
     for part in pairs(s.food) do
         if part.Parent == s.foodFolder and (s.ignored[part] or 0) <= now then
             local offset = (s.foodHomes[part] or part.Position) - root.Position
@@ -413,14 +432,16 @@ refreshFoodTarget = function(c, root)
     end
     local now = os.clock()
     if s.kind == "food" and s.target then
-        if s.target.Parent ~= s.foodFolder then
+        local expired = s.foodSelectedAt and now - s.foodSelectedAt >= 6
+        if s.target.Parent ~= s.foodFolder or expired then
+            if expired then s.ignored[s.target] = now + 10 end
             s.nextFoodScan = nil
             s.command, s.recoverUntil, s.motionAt = nil, nil, nil
             clearTarget()
         end
     end
     if not s.target then
-        local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or cfg.radius)
+        local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or math.huge)
         if nextFood then
             s.target, s.kind, s.foodSelectedAt = nextFood, "food", now
             s.foodDistance = (nextFood.Position - root.Position).Magnitude
@@ -893,7 +914,7 @@ button(tabs.farm, "Start Fast Food Farm", function()
     setFlag("farm", true); setFlag("speed", true)
     s.status = "Fast food farm running."
 end, "One click: fast swimming and food farming. No target teleports.")
-toggle(tabs.farm, "farm", "Food Autofarm", "Keeps the same food until it disappears. Recovery retries the same target.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Targets one loaded orb. Advances on removal or after 6 seconds; temporarily skips failed orbs.")
 toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Nearby stronger NPCs do not interrupt farming.")
 toggle(tabs.progression, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
 toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
