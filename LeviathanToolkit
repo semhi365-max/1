@@ -33,12 +33,12 @@ local function startToolkit()
         end
     end) end
 -- Leviathan Toolkit / WindUI
--- Food targets expire after 500 ms without approach progress; collection retargets immediately.
+-- One target at a time; confirmed removal/death advances, sustained stalls trigger recovery.
 -- Right Shift: show/hide. Use individual toggles to stop features.
 -- Minimal English menu; no biome options or System/Status panels.
 -- All farming uses continuous swimming. No target teleports; clear water and auto-respawn removed.
 -- Start Fast Food Farm enables farming, speed boost and stronger-NPC avoidance in one click.
--- One speed slider controls manual swimming and farm travel. Autofarm starts at 3x; capped at 600 studs/s.
+-- One speed slider controls manual swimming and farm travel. Autofarm starts at 2.5x; slider maximum 3x; capped at 600 studs/s.
 -- WASD, Space/E up, Q down, Left Shift sprint. Touch input is used when available.
 -- Noclip uses small continuous position steps and reapplies its pose after CreatureSwim,
 -- only when explicitly enabled. NPC farming does not force root poses.
@@ -108,14 +108,14 @@ end)
 assert(loaded and type(WindUI) == "table", "Could not load WindUI: " .. tostring(WindUI))
 
 local cfg = {
-    farm = false, hunt = false, bite = false, ability = false,
+    farm = false, hunt = false, bite = false, ability = false, dismissOffers = true,
     speed = false, noclip = false, esp = false, rewards = false,
     flee = false, sweep = false, evolve = false, boss = false, waves = false,
-    weakerOnly = true, speedMultiplier = 3.5, radius = 1200,
+    weakerOnly = true, speedMultiplier = 2.5, radius = 1200,
     healthFloor = 25, threatRange = 100,
     sweepRadius = 90,
 }
-local activeFlags = {"farm", "hunt", "bite", "ability", "speed", "noclip", "esp", "rewards", "flee", "sweep", "evolve", "boss", "waves"}
+local activeFlags = {"dismissOffers", "farm", "hunt", "bite", "ability", "speed", "noclip", "esp", "rewards", "flee", "sweep", "evolve", "boss", "waves"}
 local s = {
     alive = true, dead = false, visible = true, status = "Ready. Choose a feature.",
     connections = {}, jobs = {}, buttons = {}, food = {}, foodConnections = {},
@@ -229,7 +229,9 @@ local function speedFor(c, boost)
     local def = definition(c)
     local move = def and def.movement or {}
     local base = move.maxSpeed or 32
-    if Input:IsKeyDown(Enum.KeyCode.LeftShift) then base = move.burstSpeed or base end
+    local touchSprint = false
+    if TouchControls and TouchControls.Read then local _, sprint = TouchControls.Read(); touchSprint = sprint == true end
+    if Input:IsKeyDown(Enum.KeyCode.LeftShift) or touchSprint then base = move.burstSpeed or base end
     local upgrade = Upgrades and Upgrades.Multiplier(player, "Speed") or 1
     return math.clamp(base * upgrade * (boost and cfg.speedMultiplier or 1), 10, 600)
 end
@@ -262,8 +264,8 @@ local function setFlag(key, value)
         end
     end
     if value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves") then
-        cfg.speedMultiplier = 3
-        if speedControl then speedControl:Set(3) end
+        cfg.speedMultiplier = 2.5
+        if speedControl then speedControl:Set(2.5) end
     end
     if value and (key == "farm" or key == "hunt" or key == "sweep" or key == "boss" or key == "waves") then
         for _, other in ipairs({"farm", "hunt", "sweep", "boss", "waves"}) do if other ~= key then cfg[other] = false end end
@@ -390,6 +392,7 @@ local function syncFoodFolder()
     local function remove(part)
         if s.food[part] then s.food[part] = nil; s.foodCount = s.foodCount - 1 end
         if s.kind == "food" and s.target == part then
+            s.nextFoodScan = nil
             clearTarget()
             if refreshFoodTarget then refreshFoodTarget() end
         end
@@ -401,6 +404,8 @@ end
 local function chooseFood(root, radius)
     local best, score = nil, math.huge
     local now = os.clock()
+    if now < (s.nextFoodScan or 0) then return nil end
+    s.nextFoodScan = now + 0.15
     for part in pairs(s.food) do
         if part.Parent == s.foodFolder and (s.ignored[part] or 0) <= now then
             local offset = part.Position - root.Position
@@ -419,20 +424,12 @@ refreshFoodTarget = function(c, root)
     if not s.alive or not (cfg.farm or cfg.sweep) then return nil end
     if not living(c, root) or s.escape or blocked(c) or inputBlocked()
         or hpPercent(c) < cfg.healthFloor or (cfg.sweep and manualInput().Magnitude > 0) then
-        if s.kind == "food" then clearTarget() end
         return nil
     end
     local now = os.clock()
-    if s.kind == "food" and s.target then
-        local distance = (s.target.Position - root.Position).Magnitude
-        if not s.foodDistance or distance < s.foodDistance - 0.5 then
-            s.foodDistance, s.foodSelectedAt = distance, now
-        end
-        local expired = s.foodSelectedAt and now - s.foodSelectedAt >= 0.5
-        if s.target.Parent ~= s.foodFolder or expired then
-            if expired then s.ignored[s.target] = now + 2 end
-            clearTarget()
-        end
+    if s.kind == "food" and s.target and s.target.Parent ~= s.foodFolder then
+        s.nextFoodScan = nil
+        clearTarget()
     end
     if not s.target then
         local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or cfg.radius)
@@ -543,8 +540,8 @@ local function brain()
     if not living(c, root) then clearTarget(); s.status = "Waiting for your creature / Play."; return end
     scanThreats(c, root)
     if s.escape then return end
-    if blocked(c) then clearTarget(); s.status = "Paused by a movement status."; return end
-    if hpPercent(c) < cfg.healthFloor then clearTarget(); s.status = "Low HP: farming and attacks paused."; return end
+    if blocked(c) then s.status = "Paused by a movement status."; return end
+    if hpPercent(c) < cfg.healthFloor then s.status = "Low HP: farming and attacks paused."; return end
     if inputBlocked() then return end
     local part = targetPart()
     if s.target and (not part or (part.Position - root.Position).Magnitude > cfg.radius
@@ -552,12 +549,16 @@ local function brain()
         or (s.kind == "food" and s.target.Parent ~= s.foodFolder)) then clearTarget() end
     if not s.target then
         if cfg.farm or (cfg.sweep and manualInput().Magnitude == 0) then
-            refreshFoodTarget(c, root)
+            -- Food selection is owned by the movement loop.
         elseif cfg.hunt or cfg.boss or cfg.waves then s.target, s.kind = chooseEnemy(c, root, cfg.radius), "npc" end
     end
     s.status = s.target and ("Target: " .. s.target.Name) or "Ready / no eligible nearby target."
     if cfg.hunt or cfg.bite or cfg.ability or cfg.boss or cfg.waves then
-        attack(c, root, s.kind == "npc" and s.target or chooseEnemy(c, root, math.min(cfg.radius, 180 + root.Size.X)))
+        if cfg.hunt or cfg.boss or cfg.waves then
+            attack(c, root, s.kind == "npc" and s.target or nil)
+        elseif not (cfg.farm or cfg.sweep) then
+            attack(c, root, chooseEnemy(c, root, math.min(cfg.radius, 180 + root.Size.X)))
+        end
     end
 end
 local function setRootPose(c, root, pose)
@@ -598,7 +599,7 @@ local function avoidObstacles(c, root, desired)
     end
     return Vector3.zero
 end
-local function navigate(c, root, part)
+local function navigate(c, root, part, dt)
     local origin = s.kind == "food" and FoodMagnet and FoodMagnet.Head(c, root, root.Size.X / 2) or root.Position
     local goal = part.Position
     local delta = goal - origin
@@ -612,14 +613,14 @@ local function navigate(c, root, part)
     end
     if not s.lastDistance or distance < s.lastDistance - 0.5 then
         s.lastDistance, s.progressAt = distance, now
-    elseif s.progressAt and now - s.progressAt > (s.kind == "npc" and 8 or 2.5) then
+    elseif s.progressAt and now - s.progressAt > (s.kind == "npc" and 12 or 6) then
         s.ignored[s.target] = now + 5; clearTarget()
         s.status = "Skipping a stalled target."; return Vector3.zero
     end
     if s.kind == "food" then
         local eat = FoodMagnet and FoodMagnet.Reach and FoodMagnet.Reach(c, root.Size.X / 2, part.Size.X) or root.Size.X / 2 + 3
         if distance <= math.max(1, eat * 0.55) then
-            -- Wait only until confirmation/removal or the 500 ms target deadline.
+            -- Hold this item until removal confirms collection; tolerate delayed replication.
             return Vector3.zero
         end
         s.contactAt = nil
@@ -632,7 +633,7 @@ local function navigate(c, root, part)
         local rootGoal = part.Position - aim * headOffset
         local move = rootGoal - root.Position
         s.facing = aim
-        return move.Magnitude > 0.001 and move.Unit * math.min(speedFor(c, true), move.Magnitude * 10) or Vector3.zero
+        return move.Magnitude > 0.001 and move.Unit * math.min(speedFor(c, true), move.Magnitude * math.min(10, 0.8 / math.max(dt or 0.016, 0.016))) or Vector3.zero
     end
     -- Reposition briefly if damage stops; hold a reachable biting distance for bosses.
     if s.kind == "npc" and s.progressAt and now - s.progressAt > 2 then
@@ -645,7 +646,7 @@ local function navigate(c, root, part)
     end
     local stop = biteReach(c, root, part) * 0.55
     s.facing = direction
-    return direction * math.min(speedFor(c, true), math.max(0, distance - stop) * 8)
+    return direction * math.min(speedFor(c, true), math.max(0, distance - stop) * math.min(8, 0.8 / math.max(dt or 0.016, 0.016)))
 end
 local function movement(dt)
     local c, root = character()
@@ -680,7 +681,7 @@ local function movement(dt)
         end
         if cfg.sweep and manual.Magnitude > 0 then clearTarget(); part = nil end
         if part and (cfg.farm or cfg.hunt or cfg.sweep or cfg.boss or cfg.waves) then
-            desired = navigate(c, root, part)
+            desired = navigate(c, root, part, dt)
         elseif cfg.farm or cfg.hunt or cfg.boss or cfg.waves or (cfg.sweep and manual.Magnitude == 0) then desired = Vector3.zero end
 
     end
@@ -700,7 +701,7 @@ local function movement(dt)
                 s.recoverUntil = now + 0.6
                 local backward = desired.Unit * -1
                 s.recoverDirection = (backward + Vector3.yAxis).Unit
-                if s.target then s.ignored[s.target] = now + 5; clearTarget() end
+                -- Keep the same target during the recovery step; navigate handles sustained stalls.
             end
         end
     else s.motionAt = nil end
@@ -784,6 +785,32 @@ local function evolveTick()
     end
     if best then fire("Evolve", best) end
 end
+-- Only the dump's Offer X button: parent is the 20x18 group at (222,4).
+local function dismissOffer()
+    if not cfg.dismissOffers then return end
+    local offer = playerGui:FindFirstChild("Offer")
+    if not offer or not offer:IsA("ScreenGui") or not offer.Enabled then return end
+    if os.clock() < (s.offerRetryAt or 0) then return end
+    s.offerRetryAt = os.clock() + 1
+    if type(getconnections) ~= "function" then
+        notice("Auto Dismiss Offers", "Your executor cannot activate this game's close button. Close the offer manually.")
+        return
+    end
+    for _, button in ipairs(offer:GetDescendants()) do
+        local frame = button.Parent
+        if button:IsA("GuiButton") and frame and frame:IsA("GuiObject")
+            and frame.Position.X.Offset == 222 and frame.Position.Y.Offset == 4
+            and frame.Size.X.Offset == 20 and frame.Size.Y.Offset == 18 then
+            -- Button.Activated routes Gamepad input to Click(), which calls closeOffer.
+            for _, connection in ipairs(getconnections(button.Activated)) do
+                if connection.Enabled ~= false and type(connection.Function) == "function" then
+                    connection.Function({UserInputType = Enum.UserInputType.Gamepad1})
+                    return
+                end
+            end
+        end
+    end
+end
 local function rewardsTick()
     if not cfg.rewards then return end
     Rewards = Rewards or module(RS:FindFirstChild("Shared"), "RewardsConfig")
@@ -832,6 +859,7 @@ local tabs = {
     encounters = Window:Tab({Title = "Bosses & Waves", Icon = "skull"}),
     progression = Window:Tab({Title = "Evolution", Icon = "trending-up"}),
     movement = Window:Tab({Title = "Movement", Icon = "navigation"}),
+    interface = Window:Tab({Title = "Interface", Icon = "layout"}),
     visuals = Window:Tab({Title = "Visuals", Icon = "eye"}),
     rewards = Window:Tab({Title = "Rewards", Icon = "gift"}),
 }
@@ -853,13 +881,14 @@ local function slider(tab, key, label, low, high, step, desc)
             if n and n == n and math.abs(n) < math.huge then cfg[key] = math.clamp(n, low, high) end
         end)})
 end
+toggle(tabs.interface, "dismissOffers", "Auto Dismiss Offers", "Closes the game's promotional Offer popup using its X button. Requires executor event access.")
 toggle(tabs.encounters, "boss", "Auto Boss", "Targets loaded bosses using their nearest hitbox. Ignores the weaker-only filter.")
 toggle(tabs.encounters, "waves", "Waves Enemy Farm", "Targets loaded Waves enemies during a run. Join the run and choose cards in-game; this does not queue or buy anything.")
 button(tabs.farm, "Start Fast Food Farm", function()
     setFlag("farm", true); setFlag("speed", true)
     s.status = "Fast food farm running; stronger-NPC escape enabled."
 end, "One click: fast swimming + food farming + escape. No target teleports.")
-toggle(tabs.farm, "farm", "Food Autofarm", "Skips food after 500 ms without approach or collection progress. Immediately selects the next food after collection.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Locks one food until it disappears. Immediately selects the next; skips only after sustained lack of progress.")
 toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Skips the current target and fully retreats when a stronger NPC approaches.")
 toggle(tabs.progression, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
 toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
@@ -868,7 +897,7 @@ toggle(tabs.combat, "weakerOnly", "Weaker NPCs Only", "Default ON: no higher tie
 toggle(tabs.combat, "bite", "Auto Attack", "Automatically bites nearby eligible NPCs. NPC farming attacks its selected target.")
 toggle(tabs.combat, "ability", "Auto Combat Ability", "Uses your equipped combat ability on the active NPC target. Normal cooldowns apply.")
 toggle(tabs.movement, "speed", "Fast Swim", "Direct movement override for WASD / Space / E / Q. Left Shift uses burst speed.")
-speedControl = slider(tabs.movement, "speedMultiplier", "Swim Speed Multiplier", 1, 20, 0.5, "You get set back by the anti-cheat if you make it too fast. Controls both manual swimming and farming.")
+speedControl = slider(tabs.movement, "speedMultiplier", "Swim Speed Multiplier", 1, 3, 0.5, "You get set back by the anti-cheat if you make it too fast. Controls both manual swimming and farming.")
 toggle(tabs.movement, "noclip", "Noclip", "Detected")
 toggle(tabs.combat, "flee", "Escape Stronger NPCs", "Manual escape mode. Both autofarms always avoid and flee stronger NPCs automatically.")
 button(tabs.movement, "Save Current Position", function()
@@ -891,6 +920,26 @@ button(tabs.rewards, "Use Ready Free Spin", function()
     local at = tonumber(player:GetAttribute("FreeSpinAt"))
     if at and at <= Workspace:GetServerTimeNow() then invoke("WheelSpin") else notice("Free Spin", "No free spin is ready yet.") end
 end)
+-- Activated supports mouse and touch; this remains available when WindUI is hidden.
+local menuButton = Instance.new("TextButton")
+menuButton.Name, menuButton.Text = "MenuButton", "Menu"
+menuButton.Size = UDim2.fromOffset(72, 48)
+menuButton.Position = UDim2.new(1, -84, 0, 8)
+menuButton.BackgroundColor3 = Color3.fromRGB(28, 38, 65)
+menuButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+menuButton.TextSize = 18
+menuButton.Parent = gui
+connect(menuButton.Activated, guard(function() Window:Toggle() end))
+local function fitWindow()
+    local camera = Workspace.CurrentCamera
+    if not camera or not Window.SetSize then return end
+    local viewport = camera.ViewportSize
+    Window:SetSize(UDim2.fromOffset(math.min(660, math.max(260, viewport.X - 24)), math.min(520, math.max(220, viewport.Y - 80))))
+end
+fitWindow()
+if Workspace.CurrentCamera and Workspace.CurrentCamera.GetPropertyChangedSignal then
+    connect(Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), guard(fitWindow))
+end
 Window:OnOpen(function() s.visible = true; if s.alive then releaseMouse() end end)
 Window:OnClose(function() s.visible = false; releaseMouse() end)
 Window:OnDestroy(function() if s.alive then disposeToolkit(true) end end)
@@ -908,12 +957,9 @@ end) end
 local foodEvent = remote("FoodEaten", "RemoteEvent")
 if foodEvent then connect(foodEvent.OnClientEvent, function(position)
     s.confirmations, s.lastFood = s.confirmations + 1, os.clock()
-    local part = s.kind == "food" and targetPart()
-    -- A generic food event can refer to another item, so only advance a nearby target.
-    if part and typeof(position) == "Vector3" and (position - part.Position).Magnitude <= math.max(3, part.Size.X) then
-        s.ignored[s.target] = os.clock() + 2; clearTarget()
-        refreshFoodTarget()
-    end
+    -- FoodEaten has no item ID: nearby orbs can share a position.
+    -- Only ChildRemoved confirms which target was collected.
+
 end) end
 syncFoodFolder()
 connect(Run.PreSimulation, guard(movement))
@@ -934,7 +980,7 @@ local brainClock, visualClock, rewardClock, evolveClock = 0, 0, 0, 0
 connect(Run.Heartbeat, guard(function(dt)
     brainClock, visualClock, rewardClock = brainClock + dt, visualClock + dt, rewardClock + dt
     if brainClock >= 0.1 then brainClock = 0; guard(brain)() end
-    if visualClock >= 0.5 then visualClock = 0; syncFoodFolder(); updateVisuals() end
+    if visualClock >= 0.5 then visualClock = 0; guard(dismissOffer)(); syncFoodFolder(); updateVisuals() end
     if rewardClock >= 15 then rewardClock = 0; guard(rewardsTick)() end
     evolveClock = evolveClock + dt
     if evolveClock >= 5 then evolveClock = 0; guard(evolveTick)() end
