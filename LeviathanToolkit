@@ -33,7 +33,7 @@ local function startToolkit()
         end
     end) end
 -- Leviathan Toolkit / WindUI
--- One food target until removal or four seconds; timed-out orbs are excluded for ten seconds.
+-- Food stays locked until removed; recovery retries the same orb without a time-based skip.
 -- Right Shift: show/hide. Use individual toggles to stop features.
 -- Minimal English menu; no biome options or System/Status panels.
 -- All farming uses continuous swimming. No target teleports; clear water and auto-respawn removed.
@@ -237,7 +237,6 @@ end
 local function clearTarget()
     s.target, s.kind, s.contactAt, s.lastDistance, s.progressAt = nil, nil, nil, nil, nil
     s.foodSelectedAt, s.foodDistance = nil, nil
-    s.detourDirection, s.detourUntil = nil, nil
     s.facing, s.targetHP, s.damageAt, s.repositionUntil, s.repositionAt = nil, nil, nil, nil, nil
 end
 local function restoreCollision()
@@ -363,14 +362,9 @@ local function syncFoodFolder()
     if folder == s.foodFolder then return end
     for _, c in ipairs(s.foodConnections) do c:Disconnect() end
     s.foodConnections, s.food, s.foodCount, s.foodFolder = {}, {}, 0, folder
-    s.nextFoodScan, s.foodReconcileAt = nil, nil
-    if s.kind == "food" then clearTarget() end
     if not folder then return end
     local function add(part)
-        if part:IsA("BasePart") and not s.food[part] then
-            s.food[part] = true; s.foodCount = s.foodCount + 1
-            s.nextFoodScan = nil
-        end
+        if part:IsA("BasePart") and not s.food[part] then s.food[part] = true; s.foodCount = s.foodCount + 1 end
     end
     local function remove(part)
         if s.food[part] then s.food[part] = nil; s.foodCount = s.foodCount - 1 end
@@ -390,21 +384,6 @@ local function chooseFood(root, radius)
     local now = os.clock()
     if now < (s.nextFoodScan or 0) then return nil end
     s.nextFoodScan = now + 0.15
-    -- Reconcile streamed/new food when idle, without scanning every physics frame.
-    if s.foodFolder and now >= (s.foodReconcileAt or 0) then
-        s.foodReconcileAt = now + 1
-        for _, part in ipairs(s.foodFolder:GetChildren()) do
-            if part:IsA("BasePart") then
-                s.food[part] = true
-            end
-        end
-        local count = 0
-        for part in pairs(s.food) do
-            if part.Parent ~= s.foodFolder then s.food[part] = nil
-            else count = count + 1 end
-        end
-        s.foodCount = count
-    end
     for part in pairs(s.food) do
         if part.Parent == s.foodFolder and (s.ignored[part] or 0) <= now then
             local offset = part.Position - root.Position
@@ -427,16 +406,14 @@ refreshFoodTarget = function(c, root)
     end
     local now = os.clock()
     if s.kind == "food" and s.target then
-        local expired = s.foodSelectedAt and now - s.foodSelectedAt >= 4
-        if s.target.Parent ~= s.foodFolder or expired then
-            if expired then s.ignored[s.target] = now + 10 end
+        if s.target.Parent ~= s.foodFolder then
             s.nextFoodScan = nil
             s.command, s.recoverUntil, s.motionAt = nil, nil, nil
             clearTarget()
         end
     end
     if not s.target then
-        local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or math.huge)
+        local nextFood = chooseFood(root, cfg.sweep and cfg.sweepRadius or cfg.radius)
         if nextFood then
             s.target, s.kind, s.foodSelectedAt = nextFood, "food", now
             s.foodDistance = (nextFood.Position - root.Position).Magnitude
@@ -577,37 +554,20 @@ local function motors(root, velocity, facing)
 end
 local function avoidObstacles(c, root, desired)
     if cfg.noclip or desired.Magnitude < 0.01 then return desired end
-    local now = os.clock()
-    local radius = math.clamp(root.Size.X * 0.5, 0.5, 24)
-    local params = rayParams(c, s.target)
-    local function clear(direction, distance)
-        if World and direction.Y > 0 and root.Position.Y + direction.Y * distance >= World.SeaLevel - radius then return false end
-        return not Workspace:Spherecast(root.Position, radius, direction * distance, params)
-    end
-    -- Keep following a clear detour rather than turning back into the rock each frame.
-    if s.detourDirection and now < (s.detourUntil or 0) then
-        if clear(s.detourDirection, 18) then
-            s.facing = s.detourDirection
-            return s.detourDirection * math.min(desired.Magnitude, 30)
-        end
-        s.detourDirection, s.detourUntil = nil, nil
-    end
-    local direction = desired.Unit
-    local distance = math.max(12, desired.Magnitude * 0.3 + radius)
-    local hit = Workspace:Spherecast(root.Position, radius, direction * distance, params)
+    local radius = math.clamp(root.Size.X * 0.35, 0.5, 12)
+    local distance = math.max(6, desired.Magnitude * 0.15 + radius)
+    local hit = Workspace:Spherecast(root.Position, radius, desired.Unit * distance, rayParams(c, s.target))
     if not hit then return desired end
+    local direction = desired.Unit
     local slide = direction - hit.Normal * direction:Dot(hit.Normal)
-    local sides = {}
-    if slide.Magnitude > 0.15 then table.insert(sides, slide.Unit) end
-    local right = Vector3.new(-direction.Z, 0, direction.X)
-    if right.Magnitude < 0.1 then right = Vector3.xAxis else right = right.Unit end
-    table.insert(sides, right); table.insert(sides, right * -1)
-    table.insert(sides, Vector3.yAxis); table.insert(sides, Vector3.yAxis * -1)
-    for _, side in ipairs(sides) do
-        if clear(side, 36) then
-            s.detourDirection, s.detourUntil = side, now + 0.8
-            s.facing = side
-            return side * math.min(desired.Magnitude, 30)
+    if slide.Magnitude > 0.15 then
+        local result = slide.Unit * math.min(desired.Magnitude, 70)
+        if not Workspace:Spherecast(root.Position, radius, result.Unit * 8, rayParams(c, s.target)) then return result end
+    end
+    -- Choose a clear side route instead of pushing into the same wall indefinitely.
+    for _, side in ipairs({Vector3.yAxis, Vector3.new(0, -1, 0), Vector3.xAxis, Vector3.new(0, 0, 1)}) do
+        if not Workspace:Spherecast(root.Position, radius, side * 15, rayParams(c, s.target)) then
+            return side * math.min(desired.Magnitude, 45)
         end
     end
     return Vector3.zero
@@ -640,18 +600,17 @@ local function navigate(c, root, part, dt)
     if s.kind == "food" then
         local eat = FoodMagnet and FoodMagnet.Reach and FoodMagnet.Reach(c, root.Size.X / 2, part.Size.X) or root.Size.X / 2 + 3
         if distance <= math.max(1, eat * 0.55) then
-            -- Preserve feeding direction while waiting for removal.
-            s.facing = root.CFrame.LookVector
+            -- Wait for the selected orb to disappear; recovery retries this same orb.
             return Vector3.zero
         end
         s.contactAt = nil
         -- Long creatures can have their feeding point far ahead of the root.
         -- Aim at the food while steering the root into place, including reversing
         -- when the food is already between the root and the head.
-        local fromRoot = goal - root.Position
+        local fromRoot = part.Position - root.Position
         local aim = fromRoot.Magnitude > 0.001 and fromRoot.Unit or root.CFrame.LookVector
         local headOffset = (origin - root.Position).Magnitude
-        local rootGoal = goal - aim * headOffset
+        local rootGoal = part.Position - aim * headOffset
         local move = rootGoal - root.Position
         s.facing = aim
         return move.Magnitude > 0.001 and move.Unit * math.min(speedFor(c, true), move.Magnitude * math.min(10, 0.8 / math.max(dt or 0.016, 0.016))) or Vector3.zero
@@ -909,7 +868,7 @@ button(tabs.farm, "Start Fast Food Farm", function()
     setFlag("farm", true); setFlag("speed", true)
     s.status = "Fast food farm running."
 end, "One click: fast swimming and food farming. No target teleports.")
-toggle(tabs.farm, "farm", "Food Autofarm", "Targets one loaded orb. Advances on removal or after 4 seconds; temporarily skips failed orbs.")
+toggle(tabs.farm, "farm", "Food Autofarm", "Keeps the same food until it disappears. Recovery retries the same target.")
 toggle(tabs.farm, "hunt", "NPC Autofarm", "Swims up to eligible NPCs and attacks. Nearby stronger NPCs do not interrupt farming.")
 toggle(tabs.progression, "evolve", "Auto Evolve", "Spends earned biomass on the cheapest eligible next form. Skips paid-pass forms; checks every 5 seconds outside combat.")
 toggle(tabs.farm, "sweep", "Nearby Food Sweep", "Collects nearby food while you are not steering. Moves your fish; does not grant MAGNET+.")
